@@ -72,6 +72,16 @@ function shouldRelayLine(line) {
   return true;
 }
 
+// Bot log kinds that may be mirrored. `auth` (login prompts/passwords) and
+// `sent` (the bot's own echoed commands) are deliberately excluded.
+const MIRROR_LOG_KINDS = new Set(['chat', 'info', 'ok', 'warn', 'err']);
+
+/** True when a ManagedBot log entry may be queued for this Discord bridge. */
+function shouldMirrorLog(kind, line) {
+  if (typeof kind !== 'string' || !MIRROR_LOG_KINDS.has(kind)) return false;
+  return shouldRelayLine(line);
+}
+
 function isGameLine(line) {
   const text = cleanLine(line);
   if (!text) return false;
@@ -153,6 +163,17 @@ class BotDiscordBridge {
     this._started = true;
 
     await this._resolveChannel(client, bot, cfg);
+
+    // A restart can supersede this start while channel resolution is in flight.
+    // Never install a listener/timer for a stale generation.
+    if (typeof cfg.isCurrent === 'function') {
+      let current = false;
+      try { current = cfg.isCurrent() !== false; } catch (_) { current = false; }
+      if (!current) {
+        this.stop();
+        return false;
+      }
+    }
 
     this._listener = (msg) => {
       Promise.resolve()
@@ -416,5 +437,6 @@ class BotDiscordBridge {
 module.exports = {
   channelNameFor,
   shouldRelayLine,
+  shouldMirrorLog,
   BotDiscordBridge,
 };

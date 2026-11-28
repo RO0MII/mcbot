@@ -94,7 +94,7 @@ const {
   flushQueuedClaims,
 } = require('./payout-store');
 const { PayoutBridge } = require('./payout-bridge');
-const { BotDiscordBridge } = require('./automation/discord-bridge');
+const { BotDiscordBridge, shouldMirrorLog } = require('./automation/discord-bridge');
 const {
   routePanelCommand,
   executeAutomationCommand,
@@ -394,8 +394,10 @@ let payoutStore = null;
 const payoutAccountedClaims = new Set();
 const payoutSseClients = new Set();
 let payoutDiscordClient = null;
+let payoutDiscordGen = 0;
 const botDiscordClients = new Map();
 const botDiscordBridges = new Map();
+const botDiscordGens = new Map();
 
 const payoutBridge = new PayoutBridge({
   logger: {
@@ -720,6 +722,14 @@ class ManagedBot {
     this.logs.push(entry);
     if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS);
     if (this.hooks && this.hooks.broadcast) this.hooks.broadcast('log', { id: this.id, entry });
+    // Outbound Minecraft → Discord mirror. A missing/broken bridge must never
+    // affect bot logging or the SSE broadcast above.
+    try {
+      if (shouldMirrorLog(kind, entry.text)) {
+        const bridge = botDiscordBridges.get(this.id);
+        if (bridge) bridge.queueLine(entry.text);
+      }
+    } catch (_) { /* Discord relay is best effort */ }
     return entry;
   }
 
@@ -2985,6 +2995,8 @@ function loadDiscordModule() {
 }
 
 function stopPayoutDiscord() {
+  // Invalidate any in-flight restart before tearing down the current client.
+  payoutDiscordGen += 1;
   try { payoutBridge.stop(); } catch (_) { /* listener removal is best effort */ }
   if (payoutDiscordClient) {
     try { payoutDiscordClient.destroy(); } catch (_) { /* already gone */ }
@@ -2996,6 +3008,8 @@ function stopPayoutDiscord() {
 // is exclusively for the per-bot chat bridges and is never a fallback here.
 async function restartPayoutDiscord() {
   stopPayoutDiscord();
+  const gen = payoutDiscordGen;
+  const isCurrent = () => gen === payoutDiscordGen;
   if (!payoutStore || !payoutStore.discord) return false;
   const cfg = payoutStore.discord;
   const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
@@ -3017,20 +3031,30 @@ async function restartPayoutDiscord() {
     payoutBridge.start(client, payoutStore, sendPay);
   } catch (err) {
     log('Payout bridge start failed:', err && err.message ? err.message : err);
-    stopPayoutDiscord();
+    if (isCurrent()) stopPayoutDiscord();
+    else { try { client.destroy(); } catch (_) { /* stale local client only */ } }
     return false;
   }
   try {
     await client.login(token);
   } catch (err) {
     log('Payout Discord login failed:', err && err.message ? err.message : err);
-    stopPayoutDiscord();
+    if (isCurrent()) stopPayoutDiscord();
+    else { try { client.destroy(); } catch (_) { /* stale local client only */ } }
+    return false;
+  }
+  if (!isCurrent()) {
+    // A newer restart owns the module-level bridge/client now. Clean up only
+    // this stale local client.
+    try { client.destroy(); } catch (_) { /* already gone */ }
     return false;
   }
   return true;
 }
 
 function stopBotDiscord(botId) {
+  // Invalidate any in-flight restart for this bot before teardown.
+  botDiscordGens.set(botId, (botDiscordGens.get(botId) || 0) + 1);
   const bridge = botDiscordBridges.get(botId);
   if (bridge) {
     try { bridge.stop(); } catch (_) { /* listener removal is best effort */ }
@@ -3047,6 +3071,8 @@ function stopBotDiscord(botId) {
 // and `enabled === true`. No token is ever invented or reused from elsewhere.
 async function restartBotDiscord(botId) {
   stopBotDiscord(botId);
+  const gen = botDiscordGens.get(botId) || 0;
+  const isCurrent = () => gen === (botDiscordGens.get(botId) || 0);
   if (!payoutStore || !payoutStore.perBotDiscord) return false;
   const cfg = payoutStore.perBotDiscord[botId];
   if (!cfg || cfg.enabled !== true) return false;
@@ -3082,11 +3108,24 @@ async function restartBotDiscord(botId) {
   client.on('error', (err) => log(`Bot Discord error (${botId}): ${err && err.message ? err.message : err}`));
 
   const startBridge = () => {
+    if (!isCurrent()) {
+      // A newer restart owns the shared maps. Tear down only this local pair.
+      try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+      try { client.destroy(); } catch (_) { /* stale local client only */ }
+      return;
+    }
     bridge.start(client, bot, Object.assign({}, cfg, {
       profiles: profileManager,
       aliases: aliasManager,
       save: saveConfigs,
-    })).catch((err) => log(`Bot Discord bridge start failed (${botId}): ${err && err.message ? err.message : err}`));
+      isCurrent,
+    })).catch((err) => {
+      log(`Bot Discord bridge start failed (${botId}): ${err && err.message ? err.message : err}`);
+      if (!isCurrent()) {
+        try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+        try { client.destroy(); } catch (_) { /* stale local client only */ }
+      }
+    });
   };
   if (typeof client.isReady === 'function' && client.isReady()) startBridge();
   else client.once('ready', startBridge);
@@ -3095,7 +3134,16 @@ async function restartBotDiscord(botId) {
     await client.login(token);
   } catch (err) {
     log(`Bot Discord login failed (${botId}):`, err && err.message ? err.message : err);
-    stopBotDiscord(botId);
+    if (isCurrent()) stopBotDiscord(botId);
+    else {
+      try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+      try { client.destroy(); } catch (_) { /* stale local client only */ }
+    }
+    return false;
+  }
+  if (!isCurrent()) {
+    try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+    try { client.destroy(); } catch (_) { /* stale local client only */ }
     return false;
   }
   return true;

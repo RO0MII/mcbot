@@ -317,6 +317,35 @@ test('payout update rejects an invalid amount and authMode', () => {
   );
 });
 
+test('payout update validates every field before mutating the store', () => {
+  const store = fakeStore({ payoutBotId: 'b_1', balance: 5, totalPaid: 7, payoutAmount: '50M' });
+  const bot = fakeBot('b_1');
+  const ctx = { manager: { bots: new Map([['b_1', bot]]) }, payoutStore: store };
+
+  const badAmount = automationApiResponse('/api/payout', 'POST', {
+    action: 'update',
+    payoutBotId: 'b_2',
+    balance: 99,
+    totalPaid: 99,
+    payoutAmount: 'bogus',
+  }, ctx);
+  assert.equal(badAmount.code, 400);
+  assert.equal(store.payoutBotId, 'b_1');
+  assert.equal(store.balance, 5);
+  assert.equal(store.totalPaid, 7);
+  assert.equal(store.payoutAmount, '50M');
+
+  const badMode = automationApiResponse('/api/payout', 'POST', {
+    action: 'update',
+    payoutBotId: 'b_2',
+    authMode: 'hacked',
+  }, ctx);
+  assert.equal(badMode.code, 400);
+  assert.equal(store.payoutBotId, 'b_1');
+  assert.notEqual(store.authMode, 'hacked');
+  assert.notEqual(bot._automation.authMode, 'hacked');
+});
+
 test('payout link updates the global Discord config and restarts the bridge', () => {
   const store = fakeStore({ discord: { token: '', guildId: '', channelId: '', enabled: false } });
   const restarts = [];
@@ -375,7 +404,7 @@ test('payout pay online sends once through the injected sendPay and credits exac
 });
 
 test('payout pay uses the designated payer bot and formats the game command', () => {
-  const store = fakeStore({ payoutBotId: 'b_1', balance: 100 });
+  const store = fakeStore({ payoutBotId: 'b_1', balance: 100000000 });
   const payer = fakeBot('b_1', { status: 'online' });
   const other = fakeBot('b_2', { status: 'online' });
   const manager = { bots: new Map([['b_1', payer], ['b_2', other]]) };
@@ -399,7 +428,7 @@ test('payout pay queues when the payer is offline', () => {
     savePayout() { saves += 1; },
   };
   const res = automationApiResponse('/api/payout', 'POST', {
-    action: 'pay', mcName: 'Bob', amount: '10M',
+    action: 'pay', mcName: 'Bob', amount: '10',
   }, ctx);
   assert.equal(res.code, 202);
   assert.equal(res.payload.queued, true);
@@ -427,6 +456,48 @@ test('payout pay queues on a send failure instead of crediting', () => {
   assert.equal(store.claims[0].status, 'queued');
   assert.equal(store.balance, 100);
   assert.equal(store.totalPaid, 0);
+});
+
+test('payout pay rejects an insufficient balance before sending', () => {
+  const store = fakeStore({ payoutBotId: 'b_1', balance: 10 });
+  const bot = fakeBot('b_1', { status: 'online' });
+  let sends = 0;
+  const ctx = {
+    manager: { bots: new Map([['b_1', bot]]) },
+    payoutStore: store,
+    sendPay() { sends += 1; return true; },
+  };
+  const res = automationApiResponse('/api/payout', 'POST', {
+    action: 'pay', mcName: 'Alice', amount: 50,
+  }, ctx);
+  assert.equal(res.code, 400);
+  assert.equal(res.payload.error, 'Insufficient balance.');
+  assert.equal(sends, 0);
+  assert.equal(store.balance, 10);
+  assert.equal(store.claims.length, 0);
+});
+
+test('payout pay refuses a second payment while a claim is pending', () => {
+  const pending = { id: 'c_pending', mcName: 'Alice', mcUsername: 'Alice', amount: 10, status: 'queued' };
+  const store = fakeStore({ payoutBotId: 'b_1', balance: 100, claims: [pending] });
+  const bot = fakeBot('b_1', { status: 'online' });
+  let sends = 0;
+  const ctx = {
+    manager: { bots: new Map([['b_1', bot]]) },
+    payoutStore: store,
+    sendPay() { sends += 1; return true; },
+  };
+  const res = automationApiResponse('/api/payout', 'POST', {
+    action: 'pay', mcName: 'alice', amount: 5,
+  }, ctx);
+  assert.equal(res.code, 409);
+  assert.equal(res.payload.ok, false);
+  assert.equal(res.payload.error, 'pending-claim');
+  assert.equal(res.payload.claim.id, 'c_pending');
+  assert.equal(sends, 0);
+  assert.equal(store.claims.length, 1);
+  assert.equal(store.claims[0].status, 'queued');
+  assert.equal(store.balance, 100);
 });
 
 test('payout pay rejects invalid names and amounts', () => {

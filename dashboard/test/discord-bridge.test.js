@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const {
   channelNameFor,
   shouldRelayLine,
+  shouldMirrorLog,
   BotDiscordBridge,
 } = require('../automation/discord-bridge');
 
@@ -139,6 +140,19 @@ test('shouldRelayLine strips colour codes and skips server noise', () => {
   assert.equal(shouldRelayLine('Alice ▶ hello'), true);
 });
 
+test('shouldMirrorLog allowlists ordinary bot log kinds only', () => {
+  for (const kind of ['chat', 'info', 'ok', 'warn', 'err']) {
+    assert.equal(shouldMirrorLog(kind, 'Alice ▶ hello'), true, kind);
+  }
+  for (const kind of ['auth', 'sent', 'tick', 'disruption', 'log', '', null, undefined]) {
+    assert.equal(shouldMirrorLog(kind, 'Alice ▶ hello'), false, String(kind));
+  }
+  assert.equal(shouldMirrorLog('chat', ''), false);
+  assert.equal(shouldMirrorLog('chat', '   '), false);
+  assert.equal(shouldMirrorLog('chat', 'VOTE TODAY for the server'), false);
+  assert.equal(shouldMirrorLog('info', '§a§l'), false);
+});
+
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 
 test('start refuses without a token or without enabled === true', async (t) => {
@@ -175,6 +189,42 @@ test('start attaches one listener, uses the configured channel and stop cleans u
   assert.equal(bridge._started, false);
   assert.equal(client.destroyed, undefined, 'injected client is never destroyed');
   assert.deepEqual(channel.sent, [], 'stop sends no offline notice');
+});
+
+test('start stops after a slow channel resolve when isCurrent turns false', async (t) => {
+  const channel = fakeChannel('disc-1');
+  const client = fakeClient();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  client.channels.fetch = async () => {
+    await gate;
+    return channel;
+  };
+  const bridge = makeBridge(t);
+  let current = true;
+
+  const starting = bridge.start(client, fakeBot(), cfgFor({ isCurrent: () => current }));
+  current = false;
+  release();
+
+  assert.equal(await starting, false);
+  assert.equal((client.listeners.get('messageCreate') || []).length, 0);
+  assert.equal(bridge._timer, null);
+  assert.equal(bridge._started, false);
+});
+
+test('start continues when isCurrent returns true after channel resolution', async (t) => {
+  const channel = fakeChannel('disc-1');
+  const client = fakeClient({ channel });
+  const bridge = makeBridge(t);
+  let calls = 0;
+
+  assert.equal(await bridge.start(client, fakeBot(), cfgFor({
+    isCurrent: () => { calls += 1; return true; },
+  })), true);
+  assert.equal(calls, 1);
+  assert.equal((client.listeners.get('messageCreate') || []).length, 1);
+  assert.notEqual(bridge._timer, null);
 });
 
 test('start finds or creates banana-<username> when channelId is absent', async (t) => {

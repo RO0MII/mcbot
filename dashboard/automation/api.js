@@ -337,45 +337,59 @@ function handlePayoutUpdate(body, ctx) {
   const store = ctx.payoutStore;
   if (!isObject(store)) return fail(503, 'Payout store unavailable.');
 
-  if (has(body, 'payoutBotId')) store.payoutBotId = text(body.payoutBotId, 100) || null;
+  // Validate every supplied field before mutating anything, so a 400 can never
+  // leave an unpersisted partial update (for example a changed payoutBotId).
+  const nextPayoutBotId = has(body, 'payoutBotId')
+    ? (text(body.payoutBotId, 100) || null)
+    : store.payoutBotId;
 
+  let nextBalance;
   if (has(body, 'balance')) {
-    const balance = nonNegative(body.balance);
-    if (balance === null) return fail(400, 'Invalid balance.');
-    store.balance = balance;
+    nextBalance = nonNegative(body.balance);
+    if (nextBalance === null) return fail(400, 'Invalid balance.');
   }
+  let nextTotalPaid;
   if (has(body, 'totalPaid')) {
-    const totalPaid = nonNegative(body.totalPaid);
-    if (totalPaid === null) return fail(400, 'Invalid total paid.');
-    store.totalPaid = totalPaid;
+    nextTotalPaid = nonNegative(body.totalPaid);
+    if (nextTotalPaid === null) return fail(400, 'Invalid total paid.');
   }
+  let nextPayoutAmount;
   if (has(body, 'payoutAmount')) {
     const amount = parseAmount(body.payoutAmount);
     if (amount === null || amount <= 0) return fail(400, 'Invalid payout amount.');
-    store.payoutAmount = String(body.payoutAmount).trim();
+    nextPayoutAmount = String(body.payoutAmount).trim();
   }
-
+  let nextAuthMode;
   if (has(body, 'authMode')) {
-    const mode = text(body.authMode, 20).toLowerCase();
-    if (!AUTH_MODES.includes(mode)) return fail(400, 'Invalid auth mode.');
+    nextAuthMode = text(body.authMode, 20).toLowerCase();
+    if (!AUTH_MODES.includes(nextAuthMode)) return fail(400, 'Invalid auth mode.');
+  }
+  const nextDiscord = isObject(body.discord) ? mergedDiscord(store.discord, body.discord) : null;
+
+  // All supplied fields are valid: apply them atomically.
+  if (has(body, 'payoutBotId')) store.payoutBotId = nextPayoutBotId;
+  if (has(body, 'balance')) store.balance = nextBalance;
+  if (has(body, 'totalPaid')) store.totalPaid = nextTotalPaid;
+  if (has(body, 'payoutAmount')) store.payoutAmount = nextPayoutAmount;
+  if (nextDiscord) store.discord = nextDiscord;
+
+  if (nextAuthMode) {
     // Display-only: the canonical value lives on the designated payer bot's
     // automation config (Task 8 deliberately left authMode out of payout.json).
-    store.authMode = mode;
-    const payer = store.payoutBotId ? getBot(ctx, store.payoutBotId) : null;
+    store.authMode = nextAuthMode;
+    const payer = nextPayoutBotId ? getBot(ctx, nextPayoutBotId) : null;
     if (payer && typeof payer.updateConfig === 'function') {
-      try { payer.updateConfig({ automation: { authMode: mode } }); } catch (_) { /* keep display mode */ }
+      try { payer.updateConfig({ automation: { authMode: nextAuthMode } }); } catch (_) { /* keep display mode */ }
       if (typeof ctx.save === 'function') {
         try { ctx.save(); } catch (_) { /* saveConfigs logs its own failure */ }
       }
     }
   }
 
-  if (isObject(body.discord)) store.discord = mergedDiscord(store.discord, body.discord);
-
   persist(ctx, store);
   // A Discord config change through the general update action must also apply
   // to the live bridge, exactly like the dedicated link action.
-  if (isObject(body.discord)) fireRestart(ctx, null);
+  if (nextDiscord) fireRestart(ctx, null);
   broadcast(ctx, 'payout', { payout: payoutPublic(store, ctx) });
   return ok({ ok: true, payout: payoutPublic(store, ctx) });
 }
@@ -404,6 +418,24 @@ function handlePayoutPay(body, ctx) {
   const rawAmount = has(body, 'amount') ? body.amount : store.payoutAmount;
   const amount = parseAmount(rawAmount);
   if (amount === null || amount <= 0) return fail(400, 'Invalid payout amount.');
+
+  // Never send a second payment while this MC name already has an active
+  // claim; the later flush would pay the same player again.
+  const pending = queuedClaim(store, mcName);
+  if (pending) {
+    return ok({
+      ok: false,
+      error: 'pending-claim',
+      mcName,
+      amount,
+      claim: Object.assign({}, pending),
+    }, 409);
+  }
+
+  // Refuse to overspend instead of clamping the balance to zero.
+  if (typeof store.balance === 'number' && Number.isFinite(store.balance) && store.balance < amount) {
+    return fail(400, 'Insufficient balance.');
+  }
 
   const payer = store.payoutBotId ? getBot(ctx, store.payoutBotId) : null;
   const payerOnline = Boolean(payer && payer.status === 'online');
