@@ -77,7 +77,43 @@ const {
   savedSpotNeedsTpa,
 } = require('./tpa-place');
 const connectGate = require('./connect-gate');
+const {
+  AUTOMATION_DEFAULTS,
+  normalizeAutomation,
+  automationPublic,
+  isProtectedAutomationRoute,
+} = require('./automation');
+const {
+  automationApiResponse,
+  makePayoutSender,
+  payoutPublic,
+} = require('./automation/api');
+const {
+  loadPayoutStore,
+  savePayoutStore,
+  flushQueuedClaims,
+} = require('./payout-store');
+const { PayoutBridge } = require('./payout-bridge');
+const { BotDiscordBridge, shouldMirrorLog } = require('./automation/discord-bridge');
+const {
+  routePanelCommand,
+  executeAutomationCommand,
+} = require('./automation/command-router');
+const { syncMovementOwner, syncTpaOwner, resolveKillerOwner } = require('./automation/owner-sync');
+const { BoneCollector } = require('./automation/bone-collector');
+const { InventoryCleaner } = require('./automation/inventory-cleaner');
+const { MineAndSell } = require('./automation/mine-and-sell');
+const { TpKiller, resolveTpaOwner } = require('./automation/tp-killer');
+const { GuiManager } = require('./automation/gui-manager');
+const { ScriptManager } = require('./automation/script-manager');
+const { ProfileManager } = require('./automation/profile-manager');
+const { AliasManager } = require('./automation/alias-manager');
 const { Vec3 } = require('vec3');
+
+// Named bone-collector profiles and global aliases are shared runtime stores.
+// Their JSON files live under dashboard/data/ (gitignored), never in config.
+const profileManager = new ProfileManager();
+const aliasManager = new AliasManager();
 
 // Light bot profile: fewer plugins, fewer chunks, lower RAM/CPU per bot.
 const LIGHT_OPTIONS = require('./bot-options');
@@ -93,6 +129,7 @@ const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const BOTS_FILE = path.join(DATA_DIR, 'bots.json');
+const PAYOUT_FILE = path.join(DATA_DIR, 'payout.json');
 const PORTFOLIO_DIR = process.env.PORTFOLIO_DIR || '/home/ubuntu/sandun-portfolio';
 const SITE_DIR = process.env.SITE_DIR || path.join(ROOT, '..', 'docs');
 const PORT = parseInt(process.env.PORT || '80', 10);
@@ -335,10 +372,53 @@ const TPA_SEND_RE = /^\/(?:tpa|tpahere|tpaccept|tpaaccept)\b/i;
 // incoming one that should trigger the Confirm click.
 const TPA_SELF_RE = /\byou\s+(?:have\s+|just\s+)?request(?:ed|ing)?\b|\brequest\s+sent\b/i;
 
+// Automation modules expose either a public `running` getter (TpKiller,
+// GuiManager) or the canonical private `_running` field (BoneCollector,
+// InventoryCleaner). A stale `_guiOwner` must not be trusted on its own.
+function isAutomationModuleRunning(module) {
+  if (!module || typeof module !== 'object') return false;
+  if (typeof module.running === 'boolean') return module.running;
+  if (typeof module._running === 'boolean') return module._running;
+  return false;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Bot manager
 // ─────────────────────────────────────────────────────────────────────────────
 let manager = null;
+
+// ── payout / Discord runtime state ──
+// One payout store object lives for the whole process so Task 8's per-store
+// flush coalescing and the paid-transition accounting stay consistent.
+let payoutStore = null;
+const payoutAccountedClaims = new Set();
+const payoutSseClients = new Set();
+let payoutDiscordClient = null;
+let payoutDiscordGen = 0;
+const botDiscordClients = new Map();
+const botDiscordBridges = new Map();
+const botDiscordGens = new Map();
+
+const payoutBridge = new PayoutBridge({
+  logger: {
+    error: (message) => log(message),
+    warn: (message) => log(message),
+  },
+  // A claim created/flushed from Discord persists immediately and settles any
+  // queued→paid transition before the UI frame is broadcast.
+  onChange: (store) => {
+    if (!payoutStore || store !== payoutStore) return;
+    settlePayoutAccounting();
+    savePayoutState();
+    broadcastPayoutState();
+  },
+});
+
+// The single payer resolver: `payoutBotId` only, never all bots.
+const sendPay = makePayoutSender({
+  getManager: () => manager,
+  getStore: () => payoutStore,
+});
 
 class ManagedBot {
   constructor(cfg, hooks) {
@@ -367,6 +447,8 @@ class ManagedBot {
     this.reswitch = !!cfg.reswitch;
     this.desiredOn = !!cfg.desiredOn;
     this.groupIds = Array.isArray(cfg.groupIds) ? cfg.groupIds.slice(0, 50) : [];
+    // Per-bot automation config. Defaults are all-off; see automation/config.js.
+    this._automation = normalizeAutomation(cfg.automation);
 
     // ── runtime ──
     this.bot = null;
@@ -457,6 +539,24 @@ class ManagedBot {
     this._tpaRestoreTimer = null;
     this._awaitingTpaRestore = false;
     this._tpaRestoreLoggedAt = 0;
+    this._tpaQueueBlocked = false;
+    this._tpaOwner = 'trusted';
+
+    // ── automation runtime ──
+    // One module instance per bot, created lazily on first spawn/config sync.
+    // Modules are default-off; the canonical `_automation` flags decide what
+    // starts. `_guiOwner` is the single GUI owner string the modules share.
+    this._automationModules = null;
+    this._guiOwner = null;
+    this._miningMovement = false;
+    this._lastPanelCommand = '';
+
+    // A stored killer config must block the trusted watcher before the first
+    // chat line is processed, even if the spawn sync has not run yet. A bare
+    // `tpKiller: true` with no usable mode/target stays on the trusted path.
+    const killer = resolveKillerOwner(this._automation);
+    this._tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killer.enabled });
+    syncTpaOwner(this, this._tpaOwner === 'killer' ? 'killer' : 'trusted');
 
     this.addLog('info', `Bot created for ${this.host}:${this.port}`);
   }
@@ -550,6 +650,7 @@ class ManagedBot {
       reswitch: this.reswitch,
       desiredOn: this.desiredOn,
       groupIds: this.groupIds.slice(),
+      automation: automationPublic(this._automation),
       createdAt: this.createdAt,
       status: this.status,
       statusText: this.statusText,
@@ -609,6 +710,7 @@ class ManagedBot {
       reswitch: this.reswitch,
       desiredOn: this.desiredOn,
       groupIds: this.groupIds.slice(),
+      automation: normalizeAutomation(this._automation),
       createdAt: this.createdAt,
       arenaHome: this._arenaHome,
       arenaHomePlaced: !!this._arenaHomePlaced,
@@ -620,6 +722,14 @@ class ManagedBot {
     this.logs.push(entry);
     if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS);
     if (this.hooks && this.hooks.broadcast) this.hooks.broadcast('log', { id: this.id, entry });
+    // Outbound Minecraft → Discord mirror. A missing/broken bridge must never
+    // affect bot logging or the SSE broadcast above.
+    try {
+      if (shouldMirrorLog(kind, entry.text)) {
+        const bridge = botDiscordBridges.get(this.id);
+        if (bridge) bridge.queueLine(entry.text);
+      }
+    } catch (_) { /* Discord relay is best effort */ }
     return entry;
   }
 
@@ -688,6 +798,9 @@ class ManagedBot {
   // The arena home is learned from the position at the start of the AFK walk.
   // A TPA teleport moves the bot far away; reconnecting gives it a fresh /afk.
   _checkArenaPosition() {
+    // Mining owns movement. The arena supervisor must not reconnect the bot
+    // while it is deliberately walking away from the arena to a block.
+    if (this._miningMovement) return;
     if (!this.autoAfk || !this._inAfkArena || !this._arenaHome) return;
     if (this._tpaPlacePending || this._tpaPlaceUntil > now() || this._tpaRestoreTimer) return;
     if (!this.bot || !this.bot.entity || !this.bot.entity.position) return;
@@ -881,6 +994,216 @@ class ManagedBot {
     this._inAfkArena = false;
   }
 
+  // ── automation modules ──
+  // One lazy instance per bot. Passing the ManagedBot wrapper (not the raw
+  // mineflayer client) lets every module read/write the shared `_guiOwner`,
+  // send chat through the panel's `sendChat()` and use this bot's logs.
+  _ensureAutomationModules() {
+    if (this._automationModules) return this._automationModules;
+    const log = (level, message) => this.addLog(level, message);
+    this._automationModules = {
+      boneCollector: new BoneCollector({
+        log,
+        walkTo: (coords) => this._automationWalkTo(coords),
+      }),
+      inventoryCleaner: new InventoryCleaner({ log }),
+      mineAndSell: new MineAndSell({ log }),
+      tpKiller: new TpKiller({ log }),
+      guiManager: new GuiManager({ log }),
+      scripts: new ScriptManager(this.id, { log }),
+    };
+    return this._automationModules;
+  }
+
+  // Start enabled modules, stop disabled ones, and resolve the two single-owner
+  // contracts. Called on every spawn, after a config update, and after a panel
+  // command that changed an automation flag.
+  _syncAutomation() {
+    if (!this.bot || !this.bot.player) return;
+    const modules = this._ensureAutomationModules();
+    const cfg = this._automation;
+
+    // Only a fully configured killer (main/send + target, not RO0MII) may take
+    // TPA ownership. A bare `tpKiller: true` must leave the trusted watcher
+    // exactly as it was for non-killer bots.
+    const killer = resolveKillerOwner(cfg);
+    const killerWanted = killer.enabled;
+    const killerTarget = String(cfg.tpKillTarget || '').trim();
+    if (cfg.tpKiller && killer.reason === 'trusted-target') {
+      this.addLog('warn', `TP Kill: refusing target ${TPA_PLAYER} — that is the trusted TPA player.`);
+    } else if (cfg.tpKiller && !killerWanted) {
+      this.addLog('warn', 'TP Kill: enabled but idle — mode must be main or send with a target.');
+    }
+    const tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killerWanted });
+    syncTpaOwner(this, tpaOwner);
+
+    try {
+      if (killerWanted) {
+        const desiredMode = cfg.tpKillMode;
+        if (modules.tpKiller.running
+            && (modules.tpKiller.mode !== desiredMode || modules.tpKiller.targetPlayer !== killerTarget)) {
+          modules.tpKiller.stop();
+        }
+        modules.tpKiller.start(this, cfg);
+      } else if (modules.tpKiller.running) {
+        modules.tpKiller.stop();
+      }
+    } catch (e) {
+      this.addLog('warn', `TP Kill start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.boneCollector) modules.boneCollector.start(this, cfg, profileManager);
+      else if (modules.boneCollector.running) modules.boneCollector.stop();
+    } catch (e) {
+      this.addLog('warn', `Bone collector start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.inventoryCleaner) modules.inventoryCleaner.start(this, cfg);
+      else if (modules.inventoryCleaner.running) modules.inventoryCleaner.stop();
+    } catch (e) {
+      this.addLog('warn', `Inventory cleaner start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.mineAndSell) {
+        modules.mineAndSell.start(this, cfg, {
+          syncMovementOwner,
+          loadDiggingPlugin,
+        });
+      } else if (modules.mineAndSell.running) {
+        modules.mineAndSell.stop();
+      }
+    } catch (e) {
+      this.addLog('warn', `Mine and sell start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.guiManager) modules.guiManager.start(this, cfg);
+      else if (modules.guiManager.running) modules.guiManager.stop();
+    } catch (e) {
+      this.addLog('warn', `GUI manager start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.scriptsEnabled) modules.scripts.start(this, cfg);
+      else modules.scripts.stop();
+    } catch (e) {
+      this.addLog('warn', `Script manager start failed: ${e.message || e}`);
+    }
+  }
+
+  _stopAutomation() {
+    const modules = this._automationModules;
+    if (!modules) return;
+    // Chat listeners and GUI clickers stop first, window owners next, and the
+    // movement owner last so a bone/inventory stop cannot interrupt mining.
+    const order = [
+      modules.scripts,
+      modules.tpKiller,
+      modules.guiManager,
+      modules.inventoryCleaner,
+      modules.boneCollector,
+      modules.mineAndSell,
+    ];
+    for (const module of order) {
+      if (!module || typeof module.stop !== 'function') continue;
+      try { module.stop(); } catch (e) { this.addLog('warn', `Automation stop failed: ${e.message || e}`); }
+    }
+    this._miningMovement = false;
+    this._afkWalkPaused = false;
+    this._guiOwner = null;
+  }
+
+  // Bounded pathfinder walk injected into the bone collector. It must throw on
+  // failure: the collector treats a resolved promise as success. AFK is
+  // suspended through the same owner helper the mining module uses, and there
+  // is no raw setControlState fallback here.
+  async _automationWalkTo(coords) {
+    if (!coords || !Number.isFinite(Number(coords.x)) || !Number.isFinite(Number(coords.y))
+        || !Number.isFinite(Number(coords.z))) {
+      throw new Error('walkTo requires finite coordinates');
+    }
+    const raw = this.bot;
+    if (!raw || !raw.entity || !raw.entity.position) throw new Error('Bot is not spawned');
+    if (!raw.pathfinder || typeof raw.pathfinder.setGoal !== 'function') {
+      throw new Error('Pathfinder is unavailable');
+    }
+
+    let lib;
+    try {
+      lib = getPathfinder();
+    } catch (_) {
+      throw new Error('mineflayer-pathfinder is unavailable');
+    }
+    if (!lib || !lib.goals || typeof lib.goals.GoalNear !== 'function') {
+      throw new Error('Pathfinder goals are unavailable');
+    }
+
+    const miningWasActive = Boolean(this._automationModules
+      && this._automationModules.mineAndSell
+      && this._automationModules.mineAndSell.running);
+    syncMovementOwner(this, 'mining');
+    let timer = null;
+    const listeners = [];
+    try {
+      if (typeof lib.Movements === 'function' && typeof raw.pathfinder.setMovements === 'function') {
+        try {
+          const movements = new lib.Movements(raw);
+          movements.canDig = true;
+          raw.pathfinder.setMovements(movements);
+        } catch (_) {
+          // Keep pathfinder's existing movements; the goal still works.
+        }
+      }
+
+      await new Promise((resolve, reject) => {
+        let done = false;
+        const cleanup = () => {
+          for (const [event, handler] of listeners) {
+            try { raw.removeListener(event, handler); } catch (_) {}
+          }
+          listeners.length = 0;
+          if (timer) { clearTimeout(timer); timer = null; }
+        };
+        const finish = (error) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          if (error) reject(error);
+          else resolve();
+        };
+        const onGoal = () => finish();
+        const onPath = (update) => {
+          if (update && (update.status === 'noPath' || update.status === 'timeout')) {
+            finish(new Error(`path ${update.status}`));
+          }
+        };
+        const onStop = () => finish(new Error('path stopped'));
+
+        listeners.push(['goal_reached', onGoal], ['path_update', onPath], ['path_stop', onStop]);
+        for (const [event, handler] of listeners) {
+          try { raw.on(event, handler); } catch (_) {}
+        }
+
+        timer = setTimeout(() => finish(new Error('walkTo timeout')), 15000);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+
+        try {
+          raw.pathfinder.setGoal(new lib.goals.GoalNear(coords.x, coords.y, coords.z, 1));
+        } catch (error) {
+          finish(error);
+        }
+      });
+    } finally {
+      if (timer) { clearTimeout(timer); timer = null; }
+      try { raw.pathfinder.setGoal(null); } catch (_) {}
+      try { if (typeof raw.pathfinder.stop === 'function') raw.pathfinder.stop(); } catch (_) {}
+      syncMovementOwner(this, miningWasActive ? 'mining' : 'afk');
+    }
+  }
+
   // ── lifecycle ──
   start() {
     if (this.wanted && this.bot) return;
@@ -902,6 +1225,7 @@ class ManagedBot {
     this.wanted = false;
     this._clearTimers();
     this._stopAfk();
+    this._stopAutomation();
     this._verifying = false;
     try { if (this.bot) this.bot.quit(reason); } catch (_) {}
     this.bot = null;
@@ -1091,6 +1415,7 @@ class ManagedBot {
       this.lastError = e.message || String(e);
       this.addLog('err', `Could not create bot: ${this.lastError}`);
       this.setStatus('error', 'Connection failed');
+      broadcastDisruption(this, 'crash', this.lastError);
       this._scheduleReconnect(10000);
       return;
     }
@@ -1153,6 +1478,21 @@ class ManagedBot {
       // runs without anyone touching the dashboard.
       this._scheduleAutoAfk();
       this._startAliveWatch();
+      this._syncAutomation();
+      // The designated payer has just come online: flush queued claims through
+      // the same single store/sendPay pair. Never blocks the spawn path.
+      if (payoutStore && payoutStore.payoutBotId === this.id) {
+        setImmediate(() => {
+          try {
+            const pending = flushPayoutClaims();
+            if (pending && typeof pending.catch === 'function') {
+              pending.catch((err) => this.addLog('warn', `Payout flush failed: ${err.message || err}`));
+            }
+          } catch (err) {
+            this.addLog('warn', `Payout flush failed: ${err.message || err}`);
+          }
+        });
+      }
       this._refresh(true);
       this._later(() => this._maybeEat(), 2600);
       this._scheduleSwitchFallback();
@@ -1183,6 +1523,7 @@ class ManagedBot {
     bot.on('death', () => {
       if (!live()) return;
       this.addLog('warn', 'Bot died — respawning.');
+      broadcastDisruption(this, 'death', 'Bot died');
     });
 
     bot.on('kicked', (reason) => {
@@ -1269,6 +1610,7 @@ class ManagedBot {
       this.setStatus('reconnecting', label);
       this.lastError = short || this.lastError;
       this.addLog('err', `Server rejected the login: ${short || 'no reason given'}`);
+      broadcastDisruption(this, 'kick', short || label);
       if (/guard|bot verification|failed.*verif/i.test(r)) {
         this._guardKicked = true;
       }
@@ -1287,6 +1629,7 @@ class ManagedBot {
         if (this.connectedAt) this._transientKickUntil = now() + 30000;
       } else {
         this.addLog('err', `Error: ${msg}`);
+        broadcastDisruption(this, 'crash', msg);
       }
     });
 
@@ -1295,6 +1638,7 @@ class ManagedBot {
       if (!live()) return;
       this._clearTimers();
       this._stopAfk();
+      this._stopAutomation();
       this._verifying = false;
       // A tunnel can fail in two ways: it never completes the Minecraft
       // handshake, or the server drops the session with a backend internal
@@ -1303,6 +1647,7 @@ class ManagedBot {
       const route = this.proxy ? `${this.proxy.ip || this.proxy.host}:${this.proxy.port}` : '';
       const sessionSec = this.connectedAt ? Math.round((now() - this.connectedAt) / 1000) : 0;
       const endReason = clean(String(reason || this._lastKick || ''), 240);
+      broadcastDisruption(this, 'disconnect', endReason || 'Disconnected');
       // Every completed session is uptime evidence for its route — including
       // deliberate restarts. Handshakes that never reached spawn have no
       // sessionSec and must not earn credit.
@@ -1443,6 +1788,10 @@ class ManagedBot {
   // ── trusted-player TPA → /tpaaccept RO0MII → Confirm GUI ──
   // This server needs the player name: plain /tpaccept does nothing.
   _maybeAcceptTpa(message) {
+    // Bot-level ownership gate. A killer bot (or a bot with no TPA owner) must
+    // never also drive the trusted RO0MII clicker. syncTpaOwner() is the only
+    // writer of these flags.
+    if (this._tpaQueueBlocked || this._tpaOwner === 'killer' || this._tpaOwner === 'none') return;
     if (!this.bot || !this.bot.player || this.status !== 'online' || !this.loggedIn) return;
     if (now() - this._lastTpaAcceptAt < 15000) return;
     const text = tpaNorm(message);
@@ -2029,6 +2378,62 @@ class ManagedBot {
       }
     }
 
+    // Automation modules own one GUI at a time. Forward the exact window only
+    // to the module named by `_guiOwner`; GuiManager never owns a window and
+    // must not receive this event. A running module suppresses the AFK clicker
+    // only when it actually handles the window (or is awaiting an async result).
+    if (this._routeAutomationWindow(window, title)) return;
+    this._handleAfkWindowOpen(window, title);
+  }
+
+  // Returns true when an automation owner handled the window or an async
+  // handler is still deciding. A stopped module, a missing handler or a sync
+  // `false` falls through to the AFK clicker. Rejections are always logged.
+  _routeAutomationWindow(window, title) {
+    const automationOwner = this._guiOwner;
+    if (automationOwner !== 'boneCollector'
+        && automationOwner !== 'inventoryCleaner'
+        && automationOwner !== 'tpKiller') {
+      return false;
+    }
+
+    const module = this._automationModules && this._automationModules[automationOwner];
+    if (!isAutomationModuleRunning(module) || typeof module.onWindowOpen !== 'function') {
+      // Stale ownership from a crashed/stopped module would otherwise disable
+      // every fallback until teardown.
+      if (this._guiOwner === automationOwner) this._guiOwner = null;
+      this.addLog('warn', `Automation GUI owner ${automationOwner} is not running — falling back.`);
+      return false;
+    }
+
+    let result;
+    try {
+      result = module.onWindowOpen(window);
+    } catch (e) {
+      this.addLog('warn', `Automation GUI handler failed: ${e.message || e}`);
+      return false;
+    }
+
+    if (result && typeof result.then === 'function') {
+      // TpKiller.onWindowOpen is async. Do not let a rejection escape, and run
+      // the normal fallback only when it reports that it did not handle this
+      // window. The owner is kept: a running killer may still be armed for the
+      // next TPA window.
+      Promise.resolve(result)
+        .then((didHandle) => {
+          if (didHandle === true) return;
+          this._handleAfkWindowOpen(window, title);
+        })
+        .catch((e) => {
+          this.addLog('warn', `Automation GUI handler failed: ${e && e.message ? e.message : e}`);
+        });
+      return true;
+    }
+
+    return result === true;
+  }
+
+  _handleAfkWindowOpen(window, title) {
     if (now() > this._afkClickUntil) return;
     this._afkClickUntil = 0;
     this.addLog('info', `AFK GUI opened${title ? `: ${title.slice(0, 60)}` : ''} — clicking slot 1 in 0.4s.`);
@@ -2302,10 +2707,37 @@ class ManagedBot {
     if (patch.autoEat !== undefined) this.autoEat = !!patch.autoEat;
     if (patch.reswitch !== undefined) this.reswitch = !!patch.reswitch;
     if (patch.groupIds !== undefined && Array.isArray(patch.groupIds)) this.groupIds = patch.groupIds.slice(0, 50);
+    const automationPatch = {};
+    for (const key of Object.keys(AUTOMATION_DEFAULTS)) {
+      if (patch[key] !== undefined) automationPatch[key] = patch[key];
+    }
+    if (patch.automation && typeof patch.automation === 'object' && !Array.isArray(patch.automation)) {
+      Object.assign(automationPatch, patch.automation);
+    }
+    if (Object.keys(automationPatch).length) {
+      this._automation = normalizeAutomation(Object.assign({}, this._automation, automationPatch));
+    }
     if (connectionChanged && (this.wanted || this.status === 'online')) {
       this.addLog('info', 'Connection settings changed — restarting bot.');
       this.restart();
     } else {
+      // Apply automation toggles/config changes to the live module instances.
+      // Restart modules whose start-time config changed; the others follow the
+      // canonical flags through _syncAutomation().
+      if (this.bot) {
+        const modules = this._automationModules;
+        if (modules) {
+          if (modules.mineAndSell && modules.mineAndSell.running
+              && ['mineAndSell', 'mineBlock', 'mineRadius'].some((k) => k in automationPatch)) {
+            modules.mineAndSell.stop();
+          }
+          if (modules.boneCollector && modules.boneCollector.running
+              && ['boneCollector', 'boneSpawner', 'boneChest', 'boneSlot', 'boneDelayMs'].some((k) => k in automationPatch)) {
+            modules.boneCollector.stop();
+          }
+        }
+        this._syncAutomation();
+      }
       this.emit();
     }
   }
@@ -2314,6 +2746,22 @@ class ManagedBot {
 // ─────────────────────────────────────────────────────────────────────────────
 // Config validation + persistence
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Automation config may arrive nested (`automation`) or as the canonical
+// top-level fields used by older records. Merge both shapes; the nested object
+// wins when a record has both.
+function automationFields(rec) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return {};
+  const out = {};
+  for (const key of Object.keys(AUTOMATION_DEFAULTS)) {
+    if (rec[key] !== undefined) out[key] = rec[key];
+  }
+  if (rec.automation && typeof rec.automation === 'object' && !Array.isArray(rec.automation)) {
+    Object.assign(out, rec.automation);
+  }
+  return out;
+}
+
 function normalizeConfig(input, existing) {
   const src = Object.assign({}, existing || {}, input || {});
   const name = clean(src.name, 16).trim();
@@ -2347,6 +2795,11 @@ function normalizeConfig(input, existing) {
     autoEat: src.autoEat !== false,
     reswitch: !!src.reswitch,
     groupIds: Array.isArray(src.groupIds) ? src.groupIds.filter((id) => typeof id === 'string').slice(0, 50) : [],
+    automation: normalizeAutomation(Object.assign(
+      {},
+      automationFields(existing),
+      automationFields(input),
+    )),
   };
 }
 
@@ -2401,6 +2854,326 @@ function saveConfigs() {
   } catch (e) {
     log('save failed:', e.message);
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Payout store, accounting, Discord lifecycle and SSE
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Load once at boot. Real I/O errors are logged and leave the store unavailable
+// rather than silently replacing an unreadable payout.json with defaults.
+function loadPayoutState() {
+  try {
+    payoutStore = loadPayoutStore(PAYOUT_FILE);
+    payoutAccountedClaims.clear();
+    for (const claim of payoutStore.claims || []) {
+      if (claim && claim.status === 'paid') payoutAccountedClaims.add(claim.id);
+    }
+    return true;
+  } catch (err) {
+    payoutStore = null;
+    log('payout store load failed:', err && err.message ? err.message : err);
+    return false;
+  }
+}
+
+function savePayoutState() {
+  if (!payoutStore) return null;
+  try {
+    // Persist a normalized copy but keep the in-memory store (including the
+    // claims array and each claim object) intact. Task 9's bridge checks the
+    // claim object returned by createClaim() after flushing, so replacing the
+    // array here would make a paid claim look queued to Discord.
+    savePayoutStore(PAYOUT_FILE, payoutStore);
+    return payoutStore;
+  } catch (err) {
+    log('payout save failed:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+// Credit only claims that have just become `paid`. Paid claims present at boot
+// are seeded into `payoutAccountedClaims`, and an immediate admin pay has no
+// claim at all, so neither path can double-count.
+function settlePayoutAccounting() {
+  if (!payoutStore || !Array.isArray(payoutStore.claims)) return 0;
+  let credited = 0;
+  for (const claim of payoutStore.claims) {
+    if (!claim || claim.status !== 'paid') continue;
+    const id = claim.id || `${claim.mcName || claim.mcUsername}:${claim.paidAt}:${claim.amount}`;
+    if (payoutAccountedClaims.has(id)) continue;
+    payoutAccountedClaims.add(id);
+    const amount = Number(claim.amount);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    payoutStore.balance = Math.max(0, (Number(payoutStore.balance) || 0) - amount);
+    payoutStore.totalPaid = (Number(payoutStore.totalPaid) || 0) + amount;
+    credited += 1;
+  }
+  return credited;
+}
+
+// Flush queued claims through the same sendPay used by the direct admin action
+// and the Discord bridge, then settle accounting once per flush.
+function flushPayoutClaims() {
+  if (!payoutStore || !Array.isArray(payoutStore.claims)) {
+    return { sent: 0, failed: 0, error: 'invalid-store' };
+  }
+  let summary;
+  try {
+    summary = flushQueuedClaims(payoutStore, sendPay);
+  } catch (err) {
+    log('payout flush failed:', err && err.message ? err.message : err);
+    return { sent: 0, failed: 0, error: 'flush-failed' };
+  }
+
+  const finish = (value) => {
+    const credited = settlePayoutAccounting();
+    if (credited || (value && (value.sent || value.failed))) {
+      savePayoutState();
+      broadcastPayoutState();
+    }
+    return value;
+  };
+
+  if (summary && typeof summary.then === 'function') {
+    return summary.then(finish, (err) => {
+      log('payout flush failed:', err && err.message ? err.message : err);
+      return finish({ sent: 0, failed: 0, error: 'flush-failed' });
+    });
+  }
+  return finish(summary);
+}
+
+function payoutPublicNow() {
+  return payoutPublic(payoutStore, automationApiContext());
+}
+
+// General dashboard SSE plus the dedicated `/api/payout/events` stream. Both
+// receive the same masked frame; raw tokens never enter a payload.
+function broadcastPayoutState(payload) {
+  let data = payload;
+  if (!data || typeof data !== 'object') {
+    if (!payoutStore) return;
+    data = { payout: payoutPublicNow() };
+  }
+  broadcast('payout', data);
+  if (!payoutSseClients.size) return;
+  let frame;
+  try { frame = `event: payout\ndata: ${JSON.stringify(data)}\n\n`; } catch (_) { return; }
+  for (const res of payoutSseClients) {
+    try { res.write(frame); } catch (_) { payoutSseClients.delete(res); }
+  }
+}
+
+function automationApiContext() {
+  return {
+    manager,
+    payoutStore,
+    payoutBridge,
+    sendPay,
+    save: saveConfigs,
+    aliases: aliasManager,
+    profiles: profileManager,
+    savePayout: () => savePayoutState(),
+    restartDiscord: restartDiscordFor,
+    flushPayout: flushPayoutClaims,
+    // Route payout frames through the dedicated stream as well as the main one.
+    broadcast: (type, payload) => {
+      if (type === 'payout') broadcastPayoutState(payload);
+      else broadcast(type, payload);
+    },
+  };
+}
+
+function loadDiscordModule() {
+  try {
+    return require('discord.js');
+  } catch (err) {
+    log('Discord bridge unavailable:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+function stopPayoutDiscord() {
+  // Invalidate any in-flight restart before tearing down the current client.
+  payoutDiscordGen += 1;
+  try { payoutBridge.stop(); } catch (_) { /* listener removal is best effort */ }
+  if (payoutDiscordClient) {
+    try { payoutDiscordClient.destroy(); } catch (_) { /* already gone */ }
+    payoutDiscordClient = null;
+  }
+}
+
+// The payout bridge uses only the global `store.discord` token. perBotDiscord
+// is exclusively for the per-bot chat bridges and is never a fallback here.
+async function restartPayoutDiscord() {
+  stopPayoutDiscord();
+  const gen = payoutDiscordGen;
+  const isCurrent = () => gen === payoutDiscordGen;
+  if (!payoutStore || !payoutStore.discord) return false;
+  const cfg = payoutStore.discord;
+  const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
+  if (cfg.enabled !== true || !token) return false;
+
+  const discord = loadDiscordModule();
+  if (!discord) return false;
+  let client;
+  try {
+    client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds] });
+  } catch (err) {
+    log('Payout Discord client failed:', err && err.message ? err.message : err);
+    return false;
+  }
+
+  payoutDiscordClient = client;
+  client.on('error', (err) => log(`Payout Discord error: ${err && err.message ? err.message : err}`));
+  try {
+    payoutBridge.start(client, payoutStore, sendPay);
+  } catch (err) {
+    log('Payout bridge start failed:', err && err.message ? err.message : err);
+    if (isCurrent()) stopPayoutDiscord();
+    else { try { client.destroy(); } catch (_) { /* stale local client only */ } }
+    return false;
+  }
+  try {
+    await client.login(token);
+  } catch (err) {
+    log('Payout Discord login failed:', err && err.message ? err.message : err);
+    if (isCurrent()) stopPayoutDiscord();
+    else { try { client.destroy(); } catch (_) { /* stale local client only */ } }
+    return false;
+  }
+  if (!isCurrent()) {
+    // A newer restart owns the module-level bridge/client now. Clean up only
+    // this stale local client.
+    try { client.destroy(); } catch (_) { /* already gone */ }
+    return false;
+  }
+  return true;
+}
+
+function stopBotDiscord(botId) {
+  // Invalidate any in-flight restart for this bot before teardown.
+  botDiscordGens.set(botId, (botDiscordGens.get(botId) || 0) + 1);
+  const bridge = botDiscordBridges.get(botId);
+  if (bridge) {
+    try { bridge.stop(); } catch (_) { /* listener removal is best effort */ }
+  }
+  const client = botDiscordClients.get(botId);
+  if (client) {
+    try { client.destroy(); } catch (_) { /* already gone */ }
+  }
+  botDiscordBridges.delete(botId);
+  botDiscordClients.delete(botId);
+}
+
+// One lazily-created discord.js client per bot, gated on this bot's own token
+// and `enabled === true`. No token is ever invented or reused from elsewhere.
+async function restartBotDiscord(botId) {
+  stopBotDiscord(botId);
+  const gen = botDiscordGens.get(botId) || 0;
+  const isCurrent = () => gen === (botDiscordGens.get(botId) || 0);
+  if (!payoutStore || !payoutStore.perBotDiscord) return false;
+  const cfg = payoutStore.perBotDiscord[botId];
+  if (!cfg || cfg.enabled !== true) return false;
+  const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
+  if (!token) return false;
+  const bot = manager && manager.bots ? manager.bots.get(botId) : null;
+  if (!bot) return false;
+
+  const discord = loadDiscordModule();
+  if (!discord) return false;
+  let client;
+  try {
+    client = new discord.Client({
+      intents: [
+        discord.GatewayIntentBits.Guilds,
+        discord.GatewayIntentBits.GuildMessages,
+        discord.GatewayIntentBits.MessageContent,
+      ],
+    });
+  } catch (err) {
+    log(`Bot Discord client failed (${botId}):`, err && err.message ? err.message : err);
+    return false;
+  }
+
+  const bridge = new BotDiscordBridge({
+    logger: {
+      error: (message) => log(message),
+      warn: (message) => log(message),
+    },
+  });
+  botDiscordClients.set(botId, client);
+  botDiscordBridges.set(botId, bridge);
+  client.on('error', (err) => log(`Bot Discord error (${botId}): ${err && err.message ? err.message : err}`));
+
+  const startBridge = () => {
+    if (!isCurrent()) {
+      // A newer restart owns the shared maps. Tear down only this local pair.
+      try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+      try { client.destroy(); } catch (_) { /* stale local client only */ }
+      return;
+    }
+    bridge.start(client, bot, Object.assign({}, cfg, {
+      profiles: profileManager,
+      aliases: aliasManager,
+      save: saveConfigs,
+      isCurrent,
+    })).catch((err) => {
+      log(`Bot Discord bridge start failed (${botId}): ${err && err.message ? err.message : err}`);
+      if (!isCurrent()) {
+        try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+        try { client.destroy(); } catch (_) { /* stale local client only */ }
+      }
+    });
+  };
+  if (typeof client.isReady === 'function' && client.isReady()) startBridge();
+  else client.once('ready', startBridge);
+
+  try {
+    await client.login(token);
+  } catch (err) {
+    log(`Bot Discord login failed (${botId}):`, err && err.message ? err.message : err);
+    if (isCurrent()) stopBotDiscord(botId);
+    else {
+      try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+      try { client.destroy(); } catch (_) { /* stale local client only */ }
+    }
+    return false;
+  }
+  if (!isCurrent()) {
+    try { bridge.stop(); } catch (_) { /* stale local bridge only */ }
+    try { client.destroy(); } catch (_) { /* stale local client only */ }
+    return false;
+  }
+  return true;
+}
+
+function restartDiscordFor(kind) {
+  if (kind === null || kind === undefined) {
+    return restartPayoutDiscord().catch((err) => {
+      log('Payout Discord restart failed:', err && err.message ? err.message : err);
+      return false;
+    });
+  }
+  return restartBotDiscord(String(kind)).catch((err) => {
+    log('Bot Discord restart failed:', err && err.message ? err.message : err);
+    return false;
+  });
+}
+
+function broadcastDisruption(bot, type, message) {
+  if (!bot) return;
+  try {
+    broadcast('disruption', {
+      id: bot.id,
+      botId: bot.id,
+      name: bot.name,
+      type,
+      message: String(message == null ? '' : message).slice(0, 300),
+      at: now(),
+    });
+  } catch (_) { /* SSE is best effort */ }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2604,7 +3377,7 @@ function broadcastGroups() {
 // auto-learned AFK arena take part, in dashboard order.
 function tpaQueueBots() {
   if (!manager) return [];
-  return Array.from(manager.bots.values()).filter((b) => isTpaQueueBot({
+  return Array.from(manager.bots.values()).filter((b) => !b._tpaQueueBlocked && isTpaQueueBot({
     wanted: b.wanted,
     status: b.status,
     loggedIn: b.loggedIn,
@@ -2648,7 +3421,7 @@ function runTpaQueueStep() {
   }
   const bot = manager.bots.get(q.ids[q.index]);
   q.index += 1;
-  if (!bot || !isTpaQueueBot({
+  if (!bot || bot._tpaQueueBlocked || !isTpaQueueBot({
     wanted: bot.wanted,
     status: bot.status,
     loggedIn: bot.loggedIn,
@@ -3039,6 +3812,41 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  // ── automation / scripts / aliases / payout / Discord (authenticated) ──
+  // `isAuthed()` above already covers every route in this family.
+  if (isProtectedAutomationRoute(url.pathname)) {
+    if (parts[1] === 'payout' && parts[2] === 'events' && method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      res.write('retry: 2000\n\n');
+      payoutSseClients.add(res);
+      // Comment heartbeat only; this stream emits no event type except `payout`.
+      const ping = setInterval(() => {
+        try { res.write(': ping\n\n'); } catch (_) {}
+      }, 10000);
+      const cleanup = () => { clearInterval(ping); payoutSseClients.delete(res); };
+      res.on('error', cleanup);
+      req.on('close', cleanup);
+      return;
+    }
+
+    let body = {};
+    if (method === 'POST' || method === 'PUT') {
+      try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+    }
+    if (parts[1] === 'bots' && parts[2] && parts[3]) {
+      const bot = findBot(parts[2]);
+      if (!bot) return json(res, 404, { error: 'Bot not found.' });
+    }
+    const result = automationApiResponse(url.pathname, method, body, automationApiContext());
+    return json(res, result.code, result.payload);
+  }
+
   if (parts[1] === 'bots' && parts.length === 2 && method === 'POST') {
     let body;
     try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
@@ -3266,6 +4074,7 @@ async function handleApi(req, res, url) {
       bot.desiredOn = false;
       bot.stop('Removed from dashboard');
       proxyPool.release(bot.id);
+      stopBotDiscord(bot.id);
       manager.bots.delete(bot.id);
       manager.groups.forEach((g) => { g.botIds = g.botIds.filter((id) => id !== bot.id); });
       saveConfigs();
@@ -3307,7 +4116,27 @@ async function handleApi(req, res, url) {
         else if (action === 'walk') { bot.walkNow(!!body.debug); }
         else if (action === 'switch') { bot.switchNow(); }
         else if (action === 'login') { bot.loginNow(); }
-        else if (action === 'chat') { bot.sendChat(String(body.message || '')); }
+        else if (action === 'chat') {
+          const text = String(body.message || '');
+          // Global aliases expand only on this explicit panel path. An alias
+          // may point at an automation command or at ordinary /game chat.
+          let commandText = text;
+          try { commandText = aliasManager.resolve(text); } catch (_) {}
+          // Panel-only automation path: parse before sendChat and never let a
+          // handled command fall through as game chat. In-game chat never
+          // reaches this router (see _onMessage).
+          const routed = routePanelCommand(commandText);
+          if (routed.handled) {
+            if (routed.action !== 'repeat') bot._lastPanelCommand = text;
+            await executeAutomationCommand(bot, routed, {
+              profiles: profileManager,
+              aliases: aliasManager,
+              save: saveConfigs,
+            });
+          } else {
+            bot.sendChat(commandText);
+          }
+        }
         else if (action === 'auto-eat') {
           bot.autoEat = !bot.autoEat;
           bot._eatWarned = false;
@@ -3394,6 +4223,11 @@ function createServer() {
 // ─────────────────────────────────────────────────────────────────────────────
 function boot() {
   ensureDir(DATA_DIR);
+  // AliasManager already reads aliases.json in its constructor; reload once the
+  // data directory exists so a fresh boot sees the file deterministically.
+  try { aliasManager.reload(); } catch (err) { log('alias reload failed:', err && err.message ? err.message : err); }
+  // One payout store object for the whole process (Task 8 flush identity).
+  loadPayoutState();
   manager = {
     bots: new Map(),
     groups: new Map(),
@@ -3456,11 +4290,27 @@ function boot() {
     }
   });
 
+  // Optional Discord features start after the store and bot list exist. Both
+  // are default-off and fail closed without a token/enabled config.
+  restartPayoutDiscord().catch((err) => log('Payout Discord start failed:', err && err.message ? err.message : err));
+  if (payoutStore && payoutStore.perBotDiscord) {
+    for (const botId of Object.keys(payoutStore.perBotDiscord)) {
+      restartBotDiscord(botId).catch((err) => log(`Bot Discord start failed (${botId}):`, err && err.message ? err.message : err));
+    }
+  }
+
   const shutdown = (signal) => {
     log(`${signal} — shutting down…`);
     stopTpaQueue('shutdown');
     try { server.close(); } catch (_) {}
     Array.from(manager.bots.values()).forEach((b) => { try { b.stop('Dashboard shutting down'); } catch (_) {} });
+    // Discord clients are dashboard-owned; stop listeners, then destroy the
+    // clients before the fixed 3s exit. The standalone bridge is a different
+    // process and is deliberately untouched.
+    stopPayoutDiscord();
+    for (const botId of Array.from(botDiscordBridges.keys())) stopBotDiscord(botId);
+    for (const res of payoutSseClients) { try { res.end(); } catch (_) {} }
+    payoutSseClients.clear();
     setTimeout(() => process.exit(0), 3000);
   };
   process.on('SIGINT', () => shutdown('SIGINT'));

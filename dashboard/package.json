@@ -2,8 +2,10 @@
   "name": "mcbot-control-panel",
   "version": "1.0.0",
   "private": true,
-  "description": "Panel-only dependencies. No Discord bot, no dev tools — a fresh install is just mineflayer and what it needs.",
+  "description": "Panel-only dependencies for the mcbot dashboard, including the Discord payout bridge and pathfinder automation. A fresh install is just mineflayer, its pathfinder plugin, discord.js and what they need.",
   "dependencies": {
-    "mineflayer": "4.37.1"
+    "discord.js": "^14.26.4",
+    "mineflayer": "4.37.1",
+    "mineflayer-pathfinder": "^2.4.5"
   }
 }
