@@ -10,6 +10,8 @@ const {
   loadDiggingPlugin,
   MineAndSell,
   SELL_SETTLE_MS,
+  SELL_CYCLE_BACKOFF_MS,
+  MAX_EMPTY_CYCLES,
   BALANCE_TIMEOUT_MS,
   DEPOSIT_SETTLE_MS,
 } = require('../automation/mine-and-sell');
@@ -36,6 +38,22 @@ test('chooseTool returns the real inventory slot and tolerates item types', () =
   assert.equal(chooseTool(null, block), null);
   assert.equal(chooseTool([{ name: 'hand' }], null), null);
   assert.equal(chooseTool([{ name: 'hand' }], { digTime: () => Infinity }), null);
+});
+
+test('chooseTool prefers the numeric item type even when object digTime is finite', () => {
+  // Real prismarine blocks return a finite hand-speed fallback for an object,
+  // so this used to make the first inventory item win.
+  const block = {
+    digTime: (held) => {
+      if (typeof held !== 'number') return 0.5;
+      return held === 257 ? 1 : 50;
+    },
+  };
+  const inv = [
+    { name: 'dirt', type: 1, slot: 36 },
+    { name: 'diamond_pickaxe', type: 257, slot: 37 },
+  ];
+  assert.equal(chooseTool(inv, block), 37);
 });
 
 test('parseBalance reads balance chat only', () => {
@@ -164,6 +182,32 @@ test('a disabled module never starts, loads nothing or claims movement', () => {
   assert.equal(module.movementOwner, 'afk');
 });
 
+test('start refuses without movement ownership unless AFK is already off', () => {
+  const logs = [];
+  const bot = fakeBot();
+  const module = new MineAndSell({ tickMs: 1000000, log: (level, message) => logs.push({ level, message }) });
+
+  assert.equal(module.start(bot, { mineAndSell: true }, { loadDiggingPlugin() {} }), false);
+  assert.equal(module.running, false);
+  assert.equal(module.movementOwner, 'afk');
+  assert.ok(logs.some((entry) => entry.level === 'warn' && /movement ownership/.test(entry.message)));
+
+  // A suspend hook without a restore hook is not a complete ownership claim.
+  const half = new MineAndSell({ tickMs: 1000000 });
+  assert.equal(half.start(bot, { mineAndSell: true }, {
+    loadDiggingPlugin() {},
+    suspendAfk() {},
+  }), false);
+
+  const explicit = new MineAndSell({ tickMs: 1000000 });
+  assert.equal(explicit.start(bot, { mineAndSell: true }, {
+    loadDiggingPlugin() {},
+    afkActive: false,
+  }), true);
+  assert.equal(explicit.movementOwner, 'mining');
+  explicit.stop();
+});
+
 test('start loads digging once and suspends AFK; stop restores AFK', () => {
   const bot = fakeBot({ digging: false });
   let loaded = 0;
@@ -287,11 +331,46 @@ test('a full inventory sells, reads balance and deposits', async () => {
   assert.deepEqual(bot.calls.chat, ['/sell all', '/balance', '/bank deposit 12500']);
   assert.equal(module.stats.totalDeposited, 12500);
 
-  // After the deposit settles the cycle resets and mining resumes.
+  // After the deposit settles the cycle resets but the inventory is still
+  // full, so the module backs off before trying the sell cycle again.
   const afterDeposit = t0 + SELL_SETTLE_MS + 1 + DEPOSIT_SETTLE_MS;
   assert.equal(await module.tick(afterDeposit), 'wait');
-  assert.equal(await module.tick(afterDeposit + 1), 'sell');
+  assert.equal(await module.tick(afterDeposit + 1), 'wait');
+  assert.equal(await module.tick(afterDeposit + SELL_CYCLE_BACKOFF_MS), 'sell');
   module.stop();
+});
+
+test('a sell cycle that never empties backs off and then stops', async () => {
+  const logs = [];
+  const bot = fakeBot({ full: true });
+  const { module } = startModule(bot, {
+    log: (level, message) => logs.push({ level, message }),
+  });
+
+  const runCycle = async (start) => {
+    assert.equal(await module.tick(start), 'sell');
+    assert.equal(await module.tick(start + SELL_SETTLE_MS), 'wait');
+    assert.equal(module.onMessage('Balance: 100'), true);
+    assert.equal(await module.tick(start + SELL_SETTLE_MS + 1), 'deposit');
+    return start + SELL_SETTLE_MS + 1;
+  };
+
+  let depositAt = await runCycle(1000);
+  let settledAt = depositAt + DEPOSIT_SETTLE_MS;
+  assert.equal(await module.tick(settledAt), 'wait');
+  assert.equal(module.running, true);
+
+  depositAt = await runCycle(settledAt + SELL_CYCLE_BACKOFF_MS);
+  settledAt = depositAt + DEPOSIT_SETTLE_MS;
+  assert.equal(await module.tick(settledAt), 'wait');
+  assert.equal(module.running, true);
+
+  depositAt = await runCycle(settledAt + SELL_CYCLE_BACKOFF_MS);
+  settledAt = depositAt + DEPOSIT_SETTLE_MS;
+  assert.equal(await module.tick(settledAt), 'wait');
+
+  assert.equal(module.running, false);
+  assert.ok(logs.some((entry) => /without emptying/.test(entry.message)));
 });
 
 test('an unreadable balance falls back to /bank deposit all', async () => {
@@ -348,6 +427,60 @@ test('the module stops mining and restores AFK after repeated failures', async (
   assert.equal(module.running, false);
   assert.ok(logs.some((entry) => entry.level === 'warn'));
   assert.equal(await module.tick(2000), 'wait');
+});
+
+test('failures are consecutive and a successful dig resets the streak', async () => {
+  const bot = fakeBot();
+  let digs = 0;
+  bot.dig = async () => {
+    digs += 1;
+    if (digs !== 3) throw new Error('boom');
+  };
+
+  const { module } = startModule(bot);
+  await module.tick(1000); // find
+  assert.equal(await module.tick(1001), 'dig'); // failure 1
+  assert.equal(await module.tick(1002), 'dig'); // failure 2
+  assert.equal(await module.tick(1003), 'dig'); // success resets the streak
+  assert.equal(module.running, true);
+  assert.equal(module.stats.blocksMined, 1);
+
+  await module.tick(1004); // find again
+  assert.equal(await module.tick(1005), 'dig'); // failure 1
+  assert.equal(await module.tick(1006), 'dig'); // failure 2
+  assert.equal(module.running, true);
+
+  assert.equal(await module.tick(1007), 'dig'); // failure 3 stops
+  assert.equal(module.running, false);
+  module.stop();
+});
+
+test('unreachable targets are counted and stop mining after the failure budget', async () => {
+  const logs = [];
+  const bot = fakeBot({ targetPosition: { x: 10, y: 64, z: 0 } });
+  const handlers = new Map();
+  bot.on = (event, handler) => { handlers.set(event, handler); };
+  bot.removeListener = (event) => { handlers.delete(event); };
+  bot.pathfinder.setGoal = (goal) => {
+    bot.calls.goals.push(goal);
+    if (!goal) return;
+    setImmediate(() => {
+      const handler = handlers.get('path_update');
+      if (handler) handler({ status: 'noPath' });
+    });
+  };
+
+  const { module } = startModule(bot, {
+    log: (level, message) => logs.push({ level, message }),
+  });
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    assert.equal(await module.tick(1000 + attempt * 2), 'find');
+    assert.equal(await module.tick(1001 + attempt * 2), 'wait');
+  }
+
+  assert.equal(module.running, false);
+  assert.ok(logs.some((entry) => /unreachable/.test(entry.message)));
 });
 
 test('tick does nothing while stopped', async () => {

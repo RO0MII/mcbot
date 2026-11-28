@@ -25,6 +25,8 @@ const SELL_SETTLE_MS = 3000;
 const BALANCE_TIMEOUT_MS = 8000;
 const DEPOSIT_SETTLE_MS = 2000;
 const NO_TARGET_RETRY_MS = 5000;
+const SELL_CYCLE_BACKOFF_MS = 10000;
+const MAX_EMPTY_CYCLES = 3;
 const MINE_REACH = 4.5;
 const MAX_FAIL_STREAK = 3;
 
@@ -39,8 +41,9 @@ function finiteNumber(value) {
 }
 
 // Returns the best inventory slot index for the target block, or null when no
-// tool beats "nothing usable". Tests and callers pass `block.digTime(item)`;
-// real prismarine blocks take the held item type, so that form is retried.
+// usable tool exists. Real prismarine blocks take the held item *type*, so an
+// integer `item.type` is tried first; item objects are the helper/test contract
+// and the fallback for callers whose digTime accepts items.
 function chooseTool(inventory, block) {
   if (!Array.isArray(inventory) || !block || typeof block.digTime !== 'function') return null;
 
@@ -51,14 +54,18 @@ function chooseTool(inventory, block) {
     const item = inventory[index];
     if (!item || typeof item !== 'object') continue;
 
-    let time;
-    try {
-      time = finiteNumber(block.digTime(item));
-      if (!Number.isFinite(time) && item.type !== undefined) {
-        time = finiteNumber(block.digTime(item.type));
+    let time = NaN;
+
+    // Real prismarine blocks take the held item type. Try that first when the
+    // item carries one; the object form is the test/helper contract and the
+    // fallback for callers that accept items directly.
+    if (Number.isInteger(item.type) && item.type >= 0) {
+      try { time = finiteNumber(block.digTime(item.type)); } catch (_) {}
+    }
+    if (!Number.isFinite(time)) {
+      try { time = finiteNumber(block.digTime(item)); } catch (_) {
+        continue;
       }
-    } catch (_) {
-      continue;
     }
     if (!Number.isFinite(time) || time >= bestTime) continue;
 
@@ -167,6 +174,7 @@ class MineAndSell {
     this._balance = null;
     this._depositSentAt = 0;
     this._failStreak = 0;
+    this._emptyCycles = 0;
     this.stats = {
       blocksMined: 0,
       sellCycles: 0,
@@ -186,12 +194,28 @@ class MineAndSell {
     if (!config.mineAndSell || !bot) return false;
     if (this._running) return true;
 
+    // Movement is single-owner. Refuse to start when this module cannot
+    // suspend the AFK walker; mining and the walker would otherwise both drive
+    // pathfinder. A caller that has already stopped AFK may assert it here.
+    const source = hooks && typeof hooks === 'object' ? hooks : {};
+    const ownsMovement = typeof source.syncMovementOwner === 'function'
+      || (typeof source.suspendAfk === 'function' && typeof source.restoreAfk === 'function');
+    if (!ownsMovement && source.afkActive !== false) {
+      this._report(
+        'warn',
+        'mine and sell: refusing to start without a movement ownership hook '
+        + '(suspendAfk+restoreAfk, syncMovementOwner, or hooks.afkActive === false)',
+      );
+      return false;
+    }
+
     this._bot = bot;
     this._cfg = config;
-    this._hooks = hooks && typeof hooks === 'object' ? hooks : {};
+    this._hooks = source;
     this._running = true;
     this._movementOwner = resolveMovementOwner({ miningEnabled: true, afkActive: true });
     this._failStreak = 0;
+    this._emptyCycles = 0;
     this._resetCycle();
     this.stats = {
       blocksMined: 0,
@@ -246,13 +270,32 @@ class MineAndSell {
     const raw = this._rawBot();
     if (!raw) return 'wait';
 
-    // Finish the deposit cooldown before looking for work again.
+    // Finish the deposit cooldown before looking for work again. If the
+    // inventory is still full after a complete sell-deposit cycle, back off
+    // and stop after a bounded number of empty cycles instead of spamming
+    // `/sell all` and `/bank deposit` forever.
     if (this._depositSentAt && at - this._depositSentAt >= DEPOSIT_SETTLE_MS) {
+      const stillFull = this._inventoryFull(raw);
       this._resetCycle();
+      if (stillFull) {
+        this._emptyCycles += 1;
+        if (this._emptyCycles >= MAX_EMPTY_CYCLES) {
+          this._report(
+            'warn',
+            `mine and sell: stopping after ${this._emptyCycles} sell cycles without emptying`,
+          );
+          this.stop();
+          return 'wait';
+        }
+        this._nextSellAt = at + SELL_CYCLE_BACKOFF_MS;
+      } else {
+        this._emptyCycles = 0;
+      }
       return 'wait';
     }
 
     const inventoryFull = this._inventoryFull(raw);
+    if (!inventoryFull) this._emptyCycles = 0;
     if (inventoryFull && this._nextSellAt && at < this._nextSellAt) return 'wait';
 
     if (this._target && !this._targetStillThere(raw)) this._target = null;
@@ -404,6 +447,7 @@ class MineAndSell {
         );
         if (ok === false) throw new Error('walkTo reported failure');
         if (!this._running) return false;
+        this._ok();
         return true;
       } catch (err) {
         if (this._running) this._fail(`mine and sell: ${err.message || 'walkTo failed'}`);
@@ -472,11 +516,15 @@ class MineAndSell {
         finish(false);
       }
     }), this._pathTimeoutMs, 'path timeout').then((ok) => {
-      if (ok === false) {
+      if (ok === true) {
+        this._ok();
+      } else {
         this._stopMovement();
         // A block pathfinder cannot reach is dropped so the next tick can pick
-        // a different one instead of retrying the same goal forever.
+        // a different one. Consecutive unreachable targets are bounded by the
+        // failure streak instead of looping forever with AFK suspended.
         this._target = null;
+        if (this._running) this._fail('mine and sell: target unreachable');
       }
       return ok;
     }).catch(() => {
@@ -527,6 +575,7 @@ class MineAndSell {
     }
 
     if (!this._running) return 'wait';
+    this._ok();
     this.stats.blocksMined += 1;
     this._target = null;
     return 'dig';
@@ -563,6 +612,7 @@ class MineAndSell {
     this._sellSentAt = at;
     this._nextSellAt = 0;
     this.stats.sellCycles += 1;
+    this._ok();
     return 'sell';
   }
 
@@ -571,6 +621,8 @@ class MineAndSell {
     if (!this._send('/balance')) {
       this._balanceKnown = true;
       this._balance = null;
+    } else {
+      this._ok();
     }
   }
 
@@ -589,6 +641,7 @@ class MineAndSell {
     if (amount !== null && amount !== undefined && amount > 0) {
       this.stats.totalDeposited += amount;
     }
+    this._ok();
     return 'deposit';
   }
 
@@ -655,6 +708,10 @@ class MineAndSell {
     try { if (typeof raw.pathfinder.stop === 'function') raw.pathfinder.stop(); } catch (_) {}
   }
 
+  _ok() {
+    this._failStreak = 0;
+  }
+
   _fail(message) {
     this._failStreak += 1;
     this._report('warn', message);
@@ -700,6 +757,8 @@ module.exports = {
   BALANCE_TIMEOUT_MS,
   DEPOSIT_SETTLE_MS,
   NO_TARGET_RETRY_MS,
+  SELL_CYCLE_BACKOFF_MS,
+  MAX_EMPTY_CYCLES,
   MINE_REACH,
   MAX_FAIL_STREAK,
   chooseTool,
