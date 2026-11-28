@@ -190,6 +190,75 @@ test('TpKiller leaves a non-confirmation window alone while armed', async () => 
   }
 });
 
+test('TpKiller never clicks an accept slot in a foreign non-TPA GUI', async () => {
+  const bot = fakeBot();
+  const killer = new TpKiller({ log: () => {}, clickDelayMs: 0 });
+  try {
+    killer.start(bot, { tpKiller: true, tpKillMode: 'main', tpKillTarget: 'RO0MII' });
+    bot.emit('messagestr', 'RO0MII sent you a tpa request. (CLICK TO ACCEPT)', 'chat');
+    const window = {
+      title: 'Shop — Accept offer',
+      slots: [null, { name: 'paper', displayName: 'Accept offer' }],
+    };
+    bot.openWindow(window);
+    assert.equal(await killer.onWindowOpen(window), false);
+    assert.deepEqual(bot.calls.clicks, [], 'shop accept is not a TPA confirmation');
+    assert.equal(bot._guiOwner, GUI_OWNER);
+  } finally {
+    killer.stop();
+  }
+});
+
+test('TpKiller prefers green-glass Confirm over a weaker plain-text match', async () => {
+  const bot = fakeBot();
+  const killer = new TpKiller({ log: () => {}, clickDelayMs: 0 });
+  try {
+    killer.start(bot, { tpKiller: true, tpKillMode: 'main', tpKillTarget: 'RO0MII' });
+    bot.emit('messagestr', 'RO0MII sent you a tpa request. (CLICK TO ACCEPT)', 'chat');
+    const window = {
+      title: 'Teleport Request',
+      slots: [
+        { name: 'paper', displayName: 'Confirm' },
+        { name: 'green_stained_glass_pane', displayName: 'ᴄᴏɴꜰɪʀᴍ' },
+      ],
+    };
+    bot.openWindow(window);
+    assert.equal(await killer.onWindowOpen(window), true);
+    assert.deepEqual(bot.calls.clicks, [{ slot: 1, button: 0, mode: 0 }]);
+  } finally {
+    killer.stop();
+  }
+});
+
+test('TpKiller coalesces two windows inside the click delay to one click', async () => {
+  const bot = fakeBot();
+  const killer = new TpKiller({ log: () => {}, clickDelayMs: 40 });
+  try {
+    killer.start(bot, { tpKiller: true, tpKillMode: 'main', tpKillTarget: 'RO0MII' });
+    bot.emit('messagestr', 'RO0MII sent you a tpa request. (CLICK TO ACCEPT)', 'chat');
+
+    const first = {
+      title: 'Teleport Request',
+      slots: [{ name: 'paper', displayName: 'Confirm' }],
+    };
+    const second = {
+      title: 'Teleport Request',
+      slots: [null, { name: 'green_stained_glass_pane', displayName: 'Confirm' }],
+    };
+    bot.openWindow(first);
+    assert.equal(await killer.onWindowOpen(first), true);
+    bot.openWindow(second);
+    assert.equal(await killer.onWindowOpen(second), true);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(bot.calls.clicks, [{ slot: 1, button: 0, mode: 0 }],
+      'the replaced window timer never fires a second click');
+    assert.equal(bot._guiOwner, null);
+  } finally {
+    killer.stop();
+  }
+});
+
 test('TpKiller stop clears listeners, intervals and ownership', () => {
   const bot = fakeBot();
   const killer = new TpKiller({ log: () => {}, clickDelayMs: 0 });

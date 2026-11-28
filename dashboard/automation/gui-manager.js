@@ -52,12 +52,68 @@ function findConfirmSlot(window, label) {
   return null;
 }
 
+// A teleport confirmation title contains teleport/tpa/confirm/request. A bare
+// "accept" is deliberately not enough: shop and economy menus commonly use
+// "Accept offer" and must never be mistaken for a TPA GUI.
+function looksLikeTpaTitle(title) {
+  const text = normalizeText(title);
+  if (!text) return false;
+  return /teleport|\btpa\b|confirm|request/.test(text);
+}
+
+function isGreenGlass(item) {
+  const name = normalizeText(item && item.name);
+  const text = itemText(item);
+  return ((/(?:green|lime)/.test(name) && /glass|pane/.test(name)) ||
+          (/(?:green|lime)/.test(text) && /glass|pane/.test(text)));
+}
+
+// Confirm click target for the TPA killer. Mirrors the trusted flow in
+// server.js: only a TPA-looking window may be clicked, and a green-glass
+// Confirm outranks a weaker plain-text match. A green-glass Confirm is still
+// accepted when the title is missing, as in the trusted flow.
+function findTpaConfirmSlot(window, title) {
+  const looksTpa = looksLikeTpaTitle(title);
+  const slots = window && Array.isArray(window.slots) ? window.slots : [];
+  const candidates = [];
+  for (let i = 0; i < slots.length; i += 1) {
+    const item = slots[i];
+    const text = itemText(item);
+    if (!text) continue;
+    const confirm = /confirm|accept/.test(text);
+    const glass = isGreenGlass(item);
+    const score = glass && confirm ? 3 : confirm ? 2 : glass ? 1 : 0;
+    if (score) candidates.push({ slot: i, score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  if (!best) return null;
+  return best.score >= 3 || looksTpa ? best.slot : null;
+}
+
 function cleanName(value) {
   const name = String(value == null ? '' : value)
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .trim()
     .replace(/\s+/g, ' ');
   return name.slice(0, 64);
+}
+
+// Strict numeric slot parser: '' / whitespace / null must not coerce to 0.
+function parseSlot(value) {
+  let text;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) return null;
+    text = String(value);
+  } else if (typeof value === 'string') {
+    text = value.trim();
+  } else {
+    return null;
+  }
+  if (!/^\d+$/.test(text)) return null;
+  const slot = Number(text);
+  if (!Number.isSafeInteger(slot) || slot < 0 || slot > MAX_SLOT) return null;
+  return slot;
 }
 
 // `!gui`, `!click <slot|name>`, `!shift <slot|name>`, `!close`.
@@ -77,8 +133,8 @@ function parseGuiCommand(text) {
 
   if (!rest) return null;
   if (/^\d+$/.test(rest)) {
-    const slot = Number(rest);
-    if (!Number.isInteger(slot) || slot < 0 || slot > MAX_SLOT) return null;
+    const slot = parseSlot(rest);
+    if (slot == null) return null;
     return { action, slot, name: null };
   }
   if (/^-/.test(rest)) return null;
@@ -174,8 +230,8 @@ class GuiManager {
     if (!this._canAct()) return false;
 
     const slots = Array.isArray(window.slots) ? window.slots : [];
-    const index = Number(slot);
-    if (!Number.isInteger(index) || index < 0 || index >= slots.length) {
+    const index = parseSlot(slot);
+    if (index == null || index >= slots.length) {
       this._logAt('err', `Invalid slot: ${slot}. Range: 0-${Math.max(0, slots.length - 1)}`);
       return false;
     }
@@ -203,8 +259,8 @@ class GuiManager {
     if (!this._canAct()) return false;
 
     const slots = Array.isArray(window.slots) ? window.slots : [];
-    const index = Number(slot);
-    if (!Number.isInteger(index) || index < 0 || index >= slots.length) {
+    const index = parseSlot(slot);
+    if (index == null || index >= slots.length) {
       this._logAt('err', `Invalid slot: ${slot}`);
       return false;
     }
@@ -325,6 +381,9 @@ module.exports = {
   GUI_OWNER,
   MAX_SLOT,
   parseGuiCommand,
+  parseSlot,
   findConfirmSlot,
+  findTpaConfirmSlot,
+  looksLikeTpaTitle,
   GuiManager,
 };

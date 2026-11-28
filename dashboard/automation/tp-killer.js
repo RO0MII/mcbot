@@ -20,7 +20,7 @@
  */
 
 const { normalizeAutomation } = require('./config');
-const { findConfirmSlot } = require('./gui-manager');
+const { findTpaConfirmSlot } = require('./gui-manager');
 
 const GUI_OWNER = 'tpKiller';
 const SWORD_TIERS = Object.freeze([
@@ -186,6 +186,7 @@ class TpKiller {
     this._lastAcceptAt = 0;
     this._isAttacking = false;
     this._busy = false;
+    this._confirmClicking = false;
   }
 
   get running() { return this._running; }
@@ -424,17 +425,26 @@ class TpKiller {
   async onWindowOpen(window) {
     if (!this._running || this._mode !== 'main' || !window) return false;
     if (!this._isGuiOwner()) return false;
-    if (!this._confirmUntil) return false;
+    if (!this._confirmUntil || this._confirmClicking) return false;
     if (Date.now() > this._confirmUntil) {
       this._expireConfirm();
       return false;
     }
 
-    const slot = this._confirmSlot(window);
+    // Never click a shop/economy "Accept" menu that happens to open while the
+    // TPA accept is armed. The trusted flow's TPA-title check and green-glass
+    // preference are applied here as well.
+    const slot = findTpaConfirmSlot(window, window.title);
     if (slot == null) return false;
 
     const click = () => this._clickConfirm(slot);
     if (this._clickDelayMs > 0) {
+      // A second window inside the delay replaces the first one; an orphaned
+      // timer must never produce a second click.
+      if (this._confirmTimer) {
+        clearTimeout(this._confirmTimer);
+        this._confirmTimer = null;
+      }
       this._confirmTimer = setTimeout(click, this._clickDelayMs);
       if (this._confirmTimer && typeof this._confirmTimer.unref === 'function') {
         this._confirmTimer.unref();
@@ -477,6 +487,7 @@ class TpKiller {
     this._target = '';
     this._isAttacking = false;
     this._busy = false;
+    this._confirmClicking = false;
   }
 
   _attackTick() {
@@ -487,21 +498,21 @@ class TpKiller {
   }
 
   async _clickConfirm(slot) {
-    const raw = this._rawBot();
-    if (!raw || typeof raw.clickWindow !== 'function') {
-      this._finishConfirm();
-      return false;
-    }
+    if (this._confirmClicking) return false;
+    this._confirmClicking = true;
     try {
+      const raw = this._rawBot();
+      if (!raw || typeof raw.clickWindow !== 'function') return false;
       const result = raw.clickWindow(slot, 0, 0);
       if (result && typeof result.then === 'function') await result;
       this._logAt('ok', `TP Kill: clicked Confirm in slot ${slot}.`);
-      this._finishConfirm();
       return true;
     } catch (error) {
       this._logAt('err', `TP Kill: Confirm click failed: ${error && error.message ? error.message : error}`);
-      this._finishConfirm();
       return false;
+    } finally {
+      this._finishConfirm();
+      this._confirmClicking = false;
     }
   }
 
@@ -517,14 +528,6 @@ class TpKiller {
     if (Date.now() <= this._confirmUntil) return;
     this._logAt('warn', 'TP Kill: no Confirm GUI arrived; releasing the GUI.');
     this._finishConfirm();
-  }
-
-  _confirmSlot(window) {
-    for (const label of ['confirm', 'accept']) {
-      const slot = findConfirmSlot(window, label);
-      if (slot != null) return slot;
-    }
-    return null;
   }
 
   _findPlayer() {

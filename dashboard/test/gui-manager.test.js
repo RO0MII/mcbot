@@ -106,6 +106,24 @@ test('GuiManager clicks a valid slot with the left button', async () => {
   }
 });
 
+test('GuiManager rejects empty and whitespace slot values', async () => {
+  const bot = fakeBot();
+  bot.openWindow({ slots: [{ name: 'stone' }, { name: 'dirt' }] });
+  const gui = new GuiManager({ log: () => {} });
+  try {
+    gui.start(bot, { guiManager: true });
+    assert.equal(await gui.clickSlot(''), false);
+    assert.equal(await gui.clickSlot('   '), false);
+    assert.equal(await gui.clickSlot(null), false);
+    assert.equal(await gui.shiftClick(''), false);
+    assert.equal(await gui.shiftClick('   '), false);
+    assert.equal(await gui.shiftClick(null), false);
+    assert.deepEqual(bot.calls.clicks, []);
+  } finally {
+    gui.stop();
+  }
+});
+
 test('GuiManager shift-clicks with mode 1 and clicks items by name', async () => {
   const bot = fakeBot();
   bot.openWindow({
