@@ -423,6 +423,14 @@ class TpKiller {
   // Task 7 forwards a window only to the current owner. The second ownership
   // check here guarantees a stray event can never make us click a foreign GUI.
   async onWindowOpen(window) {
+    // Any window event supersedes a pending confirm click, even a foreign one
+    // that fails the TPA guard below. Without this, the old timer would fire
+    // into whichever window is current after the replacement.
+    if (this._confirmTimer) {
+      clearTimeout(this._confirmTimer);
+      this._confirmTimer = null;
+    }
+
     if (!this._running || this._mode !== 'main' || !window) return false;
     if (!this._isGuiOwner()) return false;
     if (!this._confirmUntil || this._confirmClicking) return false;
@@ -437,14 +445,8 @@ class TpKiller {
     const slot = findTpaConfirmSlot(window, window.title);
     if (slot == null) return false;
 
-    const click = () => this._clickConfirm(slot);
+    const click = () => this._fireConfirmClick(window, slot);
     if (this._clickDelayMs > 0) {
-      // A second window inside the delay replaces the first one; an orphaned
-      // timer must never produce a second click.
-      if (this._confirmTimer) {
-        clearTimeout(this._confirmTimer);
-        this._confirmTimer = null;
-      }
       this._confirmTimer = setTimeout(click, this._clickDelayMs);
       if (this._confirmTimer && typeof this._confirmTimer.unref === 'function') {
         this._confirmTimer.unref();
@@ -495,6 +497,39 @@ class TpKiller {
     this._expireConfirm();
     if (this._busy) return;
     this.tryAttackTarget().catch(() => {});
+  }
+
+  // Re-validate immediately before the delayed click: the same window must
+  // still be current, still ours, and still look like a TPA confirmation.
+  _fireConfirmClick(window, slot) {
+    this._confirmTimer = null;
+    if (!this._running || this._mode !== 'main' || !this._isGuiOwner()) {
+      this._finishConfirm();
+      return false;
+    }
+    if (!this._confirmUntil) {
+      this._finishConfirm();
+      return false;
+    }
+    if (Date.now() > this._confirmUntil) {
+      this._expireConfirm();
+      return false;
+    }
+    if (this._confirmClicking) return false;
+
+    const raw = this._rawBot();
+    if (!raw || raw.currentWindow !== window) {
+      this._logAt('warn', 'TP Kill: window changed before the Confirm click; aborting.');
+      this._finishConfirm();
+      return false;
+    }
+    const validSlot = findTpaConfirmSlot(window, window.title);
+    if (validSlot == null || validSlot !== slot) {
+      this._logAt('warn', 'TP Kill: window no longer looks like a TPA confirmation; aborting.');
+      this._finishConfirm();
+      return false;
+    }
+    return this._clickConfirm(slot);
   }
 
   async _clickConfirm(slot) {

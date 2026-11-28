@@ -230,6 +230,61 @@ test('TpKiller prefers green-glass Confirm over a weaker plain-text match', asyn
   }
 });
 
+test('TpKiller cancels a pending confirm click when a shop GUI replaces the TPA window', async () => {
+  const bot = fakeBot();
+  const killer = new TpKiller({ log: () => {}, clickDelayMs: 40 });
+  try {
+    killer.start(bot, { tpKiller: true, tpKillMode: 'main', tpKillTarget: 'RO0MII' });
+    bot.emit('messagestr', 'RO0MII sent you a tpa request. (CLICK TO ACCEPT)', 'chat');
+
+    const tpa = {
+      title: 'Teleport Request',
+      slots: [null, { name: 'paper', displayName: 'Confirm' }],
+    };
+    bot.openWindow(tpa);
+    assert.equal(await killer.onWindowOpen(tpa), true);
+
+    const shop = {
+      title: 'Shop — Accept offer',
+      slots: [null, { name: 'paper', displayName: 'Accept offer' }],
+    };
+    bot.openWindow(shop);
+    assert.equal(await killer.onWindowOpen(shop), false);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(bot.calls.clicks, [], 'the pending TPA click must not land on the shop');
+  } finally {
+    killer.stop();
+  }
+});
+
+test('TpKiller re-validates the current window at confirm-click time', async () => {
+  const bot = fakeBot();
+  const killer = new TpKiller({ log: () => {}, clickDelayMs: 40 });
+  try {
+    killer.start(bot, { tpKiller: true, tpKillMode: 'main', tpKillTarget: 'RO0MII' });
+    bot.emit('messagestr', 'RO0MII sent you a tpa request. (CLICK TO ACCEPT)', 'chat');
+
+    const tpa = {
+      title: 'Teleport Request',
+      slots: [null, { name: 'green_stained_glass_pane', displayName: 'Confirm' }],
+    };
+    bot.openWindow(tpa);
+    assert.equal(await killer.onWindowOpen(tpa), true);
+
+    // Simulate the server replacing the window without a forwarded event.
+    bot.currentWindow = {
+      title: 'Shop — Accept offer',
+      slots: [null, { name: 'paper', displayName: 'Accept offer' }],
+    };
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(bot.calls.clicks, [], 'identity is re-checked before the click');
+    assert.equal(bot._guiOwner, null, 'aborted click releases ownership');
+  } finally {
+    killer.stop();
+  }
+});
+
 test('TpKiller coalesces two windows inside the click delay to one click', async () => {
   const bot = fakeBot();
   const killer = new TpKiller({ log: () => {}, clickDelayMs: 40 });
