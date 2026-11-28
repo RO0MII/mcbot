@@ -34,7 +34,8 @@ function cleanAlias(value) {
 
 function cleanTarget(value) {
   if (typeof value !== 'string') return null;
-  const target = value.replace(CONTROL_CHARS, '').trim();
+  if (CONTROL_CHARS.test(value)) return null;
+  const target = value.trim();
   if (!target || target.length > MAX_TARGET_LENGTH) return null;
   if (!isAllowedScriptAction(target)) return null;
   return target;
@@ -53,8 +54,8 @@ function resolveAlias(input, aliases) {
 
   const target = aliases[key];
   if (typeof target !== 'string') return input;
-  const clean = target.trim();
-  if (!clean || !isAllowedScriptAction(clean)) return input;
+  const clean = cleanTarget(target);
+  if (!clean) return input;
 
   const args = parts.slice(1).join(' ');
   return args ? `${clean} ${args}` : clean;

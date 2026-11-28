@@ -175,7 +175,7 @@ test('ScriptManager runs message triggers only when enabled and off cooldown', (
     cooldown: 5000,
   });
 
-  assert.equal(sm.start(bot), true);
+  assert.equal(sm.start(bot, { scriptsEnabled: true }), true);
   assert.equal(bot.listenerCount('messagestr'), 1);
   bot.emit('messagestr', '/pay 10', 'system');
   assert.deepEqual(bot.sent, ['thanks : /pay 10']);
@@ -199,6 +199,103 @@ test('ScriptManager refuses script execution when scripts are disabled', () => {
   assert.equal(bot.listenerCount('messagestr'), 0);
 });
 
+test('ScriptManager is default-off and reload reuses the enabled config', () => {
+  const file = path.join(tempDir('mcbot-scripts-'), 'scripts', 'b_4a.json');
+  const sm = new ScriptManager('b_4a', { file });
+  const bot = fakeBot();
+  sm.register({
+    type: 'message-trigger',
+    trigger: { pattern: 'x', matchType: 'exact' },
+    action: { type: 'chat', value: 'y' },
+  });
+
+  // No cfg is the canonical default: scripts stay off.
+  assert.equal(sm.start(bot), false);
+  assert.equal(bot.listenerCount('messagestr'), 0);
+
+  assert.equal(sm.start(bot, { scriptsEnabled: true }), true);
+  assert.equal(bot.listenerCount('messagestr'), 1);
+
+  // reload() keeps running because it reuses the stored normalized config.
+  sm.reload();
+  assert.equal(bot.listenerCount('messagestr'), 1);
+
+  // An explicit toggle-off stops the run, and a later reload cannot resume.
+  assert.equal(sm.start(bot, { scriptsEnabled: false }), false);
+  assert.equal(bot.listenerCount('messagestr'), 0);
+  sm.reload();
+  assert.equal(bot.listenerCount('messagestr'), 0);
+});
+
+test('ScriptManager suppresses its own echoed chat so triggers cannot loop', () => {
+  const file = path.join(tempDir('mcbot-scripts-'), 'scripts', 'b_4b.json');
+  const sm = new ScriptManager('b_4b', { file });
+  const bot = fakeBot();
+  bot.username = 'TestBot';
+  sm.register({
+    type: 'message-trigger',
+    trigger: { pattern: 'ping', matchType: 'contains' },
+    action: { type: 'chat', value: 'ping' },
+    cooldown: 0,
+  });
+
+  assert.equal(sm.start(bot, { scriptsEnabled: true }), true);
+  bot.emit('messagestr', '<Alice> ping', 'chat');
+  assert.deepEqual(bot.sent, ['ping']);
+
+  // The server echo arrives once as a bare line and once attributed to us.
+  bot.emit('messagestr', 'ping', 'chat');
+  bot.emit('messagestr', '<TestBot> ping', 'chat');
+  assert.deepEqual(bot.sent, ['ping']);
+
+  // The ledger is one-shot, so a later real player line can still trigger.
+  bot.emit('messagestr', '<Bob> ping', 'chat');
+  assert.deepEqual(bot.sent, ['ping', 'ping']);
+  sm.destroy();
+});
+
+test('scripts and aliases reject control characters at every boundary', () => {
+  assert.equal(makeIntervalScript({
+    interval: 5000,
+    action: { type: 'command', value: '/balance\n!quit' },
+  }), null);
+  assert.equal(makeTriggerScript({
+    trigger: { pattern: 'x' },
+    action: { type: 'chat', value: '/balance\u0000' },
+  }), null);
+
+  const scriptsFile = path.join(tempDir('mcbot-scripts-'), 'scripts', 'b_4c.json');
+  fs.mkdirSync(path.dirname(scriptsFile), { recursive: true });
+  fs.writeFileSync(scriptsFile, JSON.stringify([{
+    type: 'interval',
+    interval: 1000,
+    action: { type: 'chat', value: '/balance\n!quit' },
+  }]));
+  assert.deepEqual(new ScriptManager('b_4c', { file: scriptsFile }).list(), []);
+
+  const aliasesFile = path.join(tempDir('mcbot-aliases-'), 'aliases.json');
+  const am = new AliasManager(aliasesFile);
+  assert.equal(am.add('!x', '/balance\n!quit'), false);
+  assert.equal(resolveAlias('!x', { '!x': '/balance\n!quit' }), '!x');
+  fs.writeFileSync(aliasesFile, JSON.stringify({ '!x': '/balance\r!quit' }));
+  assert.deepEqual(new AliasManager(aliasesFile).list(), []);
+
+  // A trigger cannot smuggle a newline through {message} into a send.
+  const sm = new ScriptManager('b_4d', {
+    file: path.join(tempDir('mcbot-scripts-'), 'scripts', 'b_4d.json'),
+  });
+  const bot = fakeBot();
+  sm.register({
+    type: 'message-trigger',
+    trigger: { pattern: 'ping', matchType: 'contains' },
+    action: { type: 'chat', value: 'hi {message}' },
+  });
+  sm.start(bot, { scriptsEnabled: true });
+  bot.emit('messagestr', '<Alice> ping\n!quit', 'chat');
+  assert.deepEqual(bot.sent, []);
+  sm.destroy();
+});
+
 test('ScriptManager runs interval scripts through raw chat, never panel sendChat', () => {
   const file = path.join(tempDir('mcbot-scripts-'), 'scripts', 'b_5.json');
   const sm = new ScriptManager('b_5', { file });
@@ -211,7 +308,7 @@ test('ScriptManager runs interval scripts through raw chat, never panel sendChat
     removeListener() {},
   };
   sm.register({ type: 'interval', interval: 1000, action: { type: 'command', value: '/balance' } });
-  assert.equal(sm.start(bot), true);
+  assert.equal(sm.start(bot, { scriptsEnabled: true }), true);
   assert.equal(sm.runDue(Date.now() + 60000), 1);
   assert.deepEqual(sentChat, ['/balance']);
   assert.deepEqual(sentPanel, []);

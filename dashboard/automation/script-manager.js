@@ -19,7 +19,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { isAllowedScriptAction } = require('./config');
+const { isAllowedScriptAction, normalizeAutomation } = require('./config');
 const {
   normalizeTrigger,
   matchTrigger,
@@ -35,6 +35,9 @@ const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+const CONTROL_CHAR_TEST = /[\u0000-\u001f\u007f]/;
+const ECHO_TTL_MS = 5000;
+const ECHO_LEDGER_MAX = 64;
 
 let scriptCounter = 0;
 
@@ -70,8 +73,9 @@ function cleanCooldown(value) {
 function normalizeAction(action) {
   if (!action || typeof action !== 'object' || Array.isArray(action)) return null;
   if (typeof action.value !== 'string') return null;
+  if (CONTROL_CHAR_TEST.test(action.value)) return null;
 
-  const value = action.value.replace(CONTROL_CHARS, '').trim();
+  const value = action.value.trim();
   if (!value || value.length > MAX_ACTION_LENGTH) return null;
   if (!isAllowedScriptAction(value)) return null;
 
@@ -142,6 +146,18 @@ function scriptTime(script) {
     return finiteNumber(script.lastTriggered) || 0;
   }
   return finiteNumber(script.lastRunAt) || 0;
+}
+
+// Server echo suppression compares whole lines, so collapse formatting noise
+// without changing the actual text that was sent.
+function normalizeChatLine(value) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function textAfterSpeaker(message) {
+  const text = String(message == null ? '' : message);
+  const match = text.match(/^<[^>]+>\s*([\s\S]*)$/);
+  return match ? match[1] : text;
 }
 
 function shouldRunScript(script, message, source, now) {
@@ -221,7 +237,9 @@ class ScriptManager {
 
     this._scripts = new Map();
     this._intervals = new Map();
+    this._sentLedger = new Map();
     this._bot = null;
+    this._cfg = null;
     this._listenerBot = null;
     this._onMessage = null;
     this._running = false;
@@ -282,18 +300,24 @@ class ScriptManager {
     return true;
   }
 
-  // Start runtime execution. When a canonical automation config is supplied,
-  // `scriptsEnabled` must be true; Task 7 passes the bot's config here.
+  // Start runtime execution. Scripts are default-off: the canonical config's
+  // `scriptsEnabled` must be explicitly true. The normalized config is kept so
+  // `reload()` cannot accidentally resume execution after a toggle-off.
   start(bot, cfg) {
     if (!bot || typeof bot !== 'object') return false;
-    if (cfg && typeof cfg === 'object' && Object.prototype.hasOwnProperty.call(cfg, 'scriptsEnabled') &&
-        cfg.scriptsEnabled !== true) {
+    const config = normalizeAutomation(cfg);
+    if (config.scriptsEnabled !== true) {
+      if (this._running) this.stop();
       return false;
     }
-    if (this._running && this._bot === bot) return true;
+    if (this._running && this._bot === bot) {
+      this._cfg = config;
+      return true;
+    }
     if (this._running) this.stop();
 
     this._bot = bot;
+    this._cfg = config;
     this._running = true;
 
     const listenerBot = this._rawBot() || bot;
@@ -317,6 +341,8 @@ class ScriptManager {
     this._detachListener();
     this._running = false;
     this._bot = null;
+    this._cfg = null;
+    this._sentLedger.clear();
     return true;
   }
 
@@ -327,10 +353,11 @@ class ScriptManager {
   reload() {
     const wasRunning = this._running;
     const bot = this._bot;
+    const cfg = this._cfg;
     this.stop();
     this._scripts.clear();
     for (const script of this._read()) this._scripts.set(script.id, script);
-    if (wasRunning && bot) return this.start(bot);
+    if (wasRunning && bot) return this.start(bot, cfg);
     return this.list();
   }
 
@@ -340,6 +367,13 @@ class ScriptManager {
     const source = sourceFromPosition(position);
     const text = typeof message === 'string' ? message : String(message == null ? '' : message);
     const playerName = typeof player === 'string' ? player : (playerFromMessage(text) || '');
+
+    // The server echoes the bot's own chat back through `messagestr`. Consume
+    // the one-shot ledger entry first, then suppress any other line attributed
+    // to this bot so a "match X -> say X" trigger cannot loop forever.
+    if (this._consumeSentEcho(text)) return [];
+    if (this._isOwnLine(text, playerName)) return [];
+
     const at = Date.now();
     const ran = [];
 
@@ -387,6 +421,63 @@ class ScriptManager {
     this._intervals.delete(id);
   }
 
+  _ownUsername() {
+    const raw = this._rawBot();
+    const candidates = [
+      raw && raw.username,
+      this._bot && this._bot.username,
+      this._bot && this._bot.name,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) return normalizeChatLine(candidate);
+    }
+    return '';
+  }
+
+  _isOwnLine(message, player) {
+    const own = this._ownUsername();
+    if (!own) return false;
+    const speaker = typeof player === 'string' && player ? player : playerFromMessage(message);
+    if (!speaker) return false;
+    return normalizeChatLine(speaker) === own;
+  }
+
+  _rememberSent(value) {
+    const line = normalizeChatLine(value);
+    if (!line) return;
+    const at = Date.now();
+    this._pruneSentLedger(at);
+    if (this._sentLedger.size >= ECHO_LEDGER_MAX) {
+      const oldest = this._sentLedger.keys().next().value;
+      if (oldest != null) this._sentLedger.delete(oldest);
+    }
+    this._sentLedger.set(line, at + ECHO_TTL_MS);
+  }
+
+  // One-shot: an echoed line can satisfy at most one ledger entry, so a real
+  // player saying the same text just after the echo is not muted forever.
+  _consumeSentEcho(message) {
+    const at = Date.now();
+    this._pruneSentLedger(at);
+    const exact = normalizeChatLine(message);
+    if (exact && this._sentLedger.has(exact)) {
+      this._sentLedger.delete(exact);
+      return true;
+    }
+    const tail = normalizeChatLine(textAfterSpeaker(message));
+    if (tail && this._sentLedger.has(tail)) {
+      this._sentLedger.delete(tail);
+      return true;
+    }
+    return false;
+  }
+
+  _pruneSentLedger(at) {
+    for (const [line, expiresAt] of this._sentLedger) {
+      if (expiresAt <= at) this._sentLedger.delete(line);
+    }
+  }
+
   _send(action, context) {
     const message = context && typeof context.message === 'string' ? context.message : '';
     const player = context && typeof context.player === 'string' ? context.player : '';
@@ -394,7 +485,9 @@ class ScriptManager {
       .replace(/{message}/g, () => message)
       .replace(/{player}/g, () => player);
 
-    // Substitution can introduce protected text; re-check the final payload.
+    // Substitution can introduce control characters or protected text; re-check
+    // the final payload, including the command prefix rule.
+    if (CONTROL_CHAR_TEST.test(value)) return false;
     if (!isAllowedScriptAction(value)) return false;
     if (action.type === 'command' && !value.startsWith('/')) return false;
 
@@ -402,12 +495,14 @@ class ScriptManager {
     try {
       if (raw && typeof raw.chat === 'function') {
         raw.chat(value);
+        this._rememberSent(value);
         return true;
       }
     } catch (_) {}
     try {
       if (this._bot && typeof this._bot.sendChat === 'function') {
         this._bot.sendChat(value);
+        this._rememberSent(value);
         return true;
       }
     } catch (_) {}
