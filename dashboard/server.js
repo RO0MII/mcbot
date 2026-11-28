@@ -82,7 +82,25 @@ const {
   normalizeAutomation,
   automationPublic,
 } = require('./automation');
+const {
+  routePanelCommand,
+  executeAutomationCommand,
+} = require('./automation/command-router');
+const { syncMovementOwner, syncTpaOwner } = require('./automation/owner-sync');
+const { BoneCollector } = require('./automation/bone-collector');
+const { InventoryCleaner } = require('./automation/inventory-cleaner');
+const { MineAndSell } = require('./automation/mine-and-sell');
+const { TpKiller, resolveTpaOwner } = require('./automation/tp-killer');
+const { GuiManager } = require('./automation/gui-manager');
+const { ScriptManager } = require('./automation/script-manager');
+const { ProfileManager } = require('./automation/profile-manager');
+const { AliasManager } = require('./automation/alias-manager');
 const { Vec3 } = require('vec3');
+
+// Named bone-collector profiles and global aliases are shared runtime stores.
+// Their JSON files live under dashboard/data/ (gitignored), never in config.
+const profileManager = new ProfileManager();
+const aliasManager = new AliasManager();
 
 // Light bot profile: fewer plugins, fewer chunks, lower RAM/CPU per bot.
 const LIGHT_OPTIONS = require('./bot-options');
@@ -464,6 +482,25 @@ class ManagedBot {
     this._tpaRestoreTimer = null;
     this._awaitingTpaRestore = false;
     this._tpaRestoreLoggedAt = 0;
+    this._tpaQueueBlocked = false;
+    this._tpaOwner = 'trusted';
+
+    // ── automation runtime ──
+    // One module instance per bot, created lazily on first spawn/config sync.
+    // Modules are default-off; the canonical `_automation` flags decide what
+    // starts. `_guiOwner` is the single GUI owner string the modules share.
+    this._automationModules = null;
+    this._guiOwner = null;
+    this._miningMovement = false;
+    this._lastPanelCommand = '';
+
+    // A stored killer config must block the trusted watcher before the first
+    // chat line is processed, even if the spawn sync has not run yet. The
+    // trusted player is never a valid killer target.
+    const killerWanted = this._automation.tpKiller
+      && String(this._automation.tpKillTarget || '').toLowerCase() !== TPA_PLAYER.toLowerCase();
+    this._tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killerWanted });
+    syncTpaOwner(this, this._tpaOwner === 'killer' ? 'killer' : 'trusted');
 
     this.addLog('info', `Bot created for ${this.host}:${this.port}`);
   }
@@ -697,6 +734,9 @@ class ManagedBot {
   // The arena home is learned from the position at the start of the AFK walk.
   // A TPA teleport moves the bot far away; reconnecting gives it a fresh /afk.
   _checkArenaPosition() {
+    // Mining owns movement. The arena supervisor must not reconnect the bot
+    // while it is deliberately walking away from the arena to a block.
+    if (this._miningMovement) return;
     if (!this.autoAfk || !this._inAfkArena || !this._arenaHome) return;
     if (this._tpaPlacePending || this._tpaPlaceUntil > now() || this._tpaRestoreTimer) return;
     if (!this.bot || !this.bot.entity || !this.bot.entity.position) return;
@@ -890,6 +930,212 @@ class ManagedBot {
     this._inAfkArena = false;
   }
 
+  // ── automation modules ──
+  // One lazy instance per bot. Passing the ManagedBot wrapper (not the raw
+  // mineflayer client) lets every module read/write the shared `_guiOwner`,
+  // send chat through the panel's `sendChat()` and use this bot's logs.
+  _ensureAutomationModules() {
+    if (this._automationModules) return this._automationModules;
+    const log = (level, message) => this.addLog(level, message);
+    this._automationModules = {
+      boneCollector: new BoneCollector({
+        log,
+        walkTo: (coords) => this._automationWalkTo(coords),
+      }),
+      inventoryCleaner: new InventoryCleaner({ log }),
+      mineAndSell: new MineAndSell({ log }),
+      tpKiller: new TpKiller({ log }),
+      guiManager: new GuiManager({ log }),
+      scripts: new ScriptManager(this.id, { log }),
+    };
+    return this._automationModules;
+  }
+
+  // Start enabled modules, stop disabled ones, and resolve the two single-owner
+  // contracts. Called on every spawn, after a config update, and after a panel
+  // command that changed an automation flag.
+  _syncAutomation() {
+    if (!this.bot || !this.bot.player) return;
+    const modules = this._ensureAutomationModules();
+    const cfg = this._automation;
+
+    // A killer config is refused when its target is the trusted TPA player:
+    // that would put two clickers on the same request.
+    const killerTarget = String(cfg.tpKillTarget || '');
+    const killerWanted = Boolean(cfg.tpKiller) && killerTarget.toLowerCase() !== TPA_PLAYER.toLowerCase();
+    if (cfg.tpKiller && !killerWanted) {
+      this.addLog('warn', `TP Kill: refusing target ${TPA_PLAYER} — that is the trusted TPA player.`);
+    }
+    const tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killerWanted });
+    syncTpaOwner(this, tpaOwner);
+
+    try {
+      if (killerWanted) {
+        const desiredMode = cfg.tpKillMode === 'main' || cfg.tpKillMode === 'send' ? cfg.tpKillMode : null;
+        if (modules.tpKiller.running
+            && (modules.tpKiller.mode !== desiredMode || modules.tpKiller.targetPlayer !== killerTarget)) {
+          modules.tpKiller.stop();
+        }
+        modules.tpKiller.start(this, cfg);
+      } else if (modules.tpKiller.running) {
+        modules.tpKiller.stop();
+      }
+    } catch (e) {
+      this.addLog('warn', `TP Kill start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.boneCollector) modules.boneCollector.start(this, cfg, profileManager);
+      else if (modules.boneCollector.running) modules.boneCollector.stop();
+    } catch (e) {
+      this.addLog('warn', `Bone collector start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.inventoryCleaner) modules.inventoryCleaner.start(this, cfg);
+      else if (modules.inventoryCleaner.running) modules.inventoryCleaner.stop();
+    } catch (e) {
+      this.addLog('warn', `Inventory cleaner start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.mineAndSell) {
+        modules.mineAndSell.start(this, cfg, {
+          syncMovementOwner,
+          loadDiggingPlugin,
+        });
+      } else if (modules.mineAndSell.running) {
+        modules.mineAndSell.stop();
+      }
+    } catch (e) {
+      this.addLog('warn', `Mine and sell start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.guiManager) modules.guiManager.start(this, cfg);
+      else if (modules.guiManager.running) modules.guiManager.stop();
+    } catch (e) {
+      this.addLog('warn', `GUI manager start failed: ${e.message || e}`);
+    }
+
+    try {
+      if (cfg.scriptsEnabled) modules.scripts.start(this, cfg);
+      else modules.scripts.stop();
+    } catch (e) {
+      this.addLog('warn', `Script manager start failed: ${e.message || e}`);
+    }
+  }
+
+  _stopAutomation() {
+    const modules = this._automationModules;
+    if (!modules) return;
+    // Chat listeners and GUI clickers stop first, window owners next, and the
+    // movement owner last so a bone/inventory stop cannot interrupt mining.
+    const order = [
+      modules.scripts,
+      modules.tpKiller,
+      modules.guiManager,
+      modules.inventoryCleaner,
+      modules.boneCollector,
+      modules.mineAndSell,
+    ];
+    for (const module of order) {
+      if (!module || typeof module.stop !== 'function') continue;
+      try { module.stop(); } catch (e) { this.addLog('warn', `Automation stop failed: ${e.message || e}`); }
+    }
+    this._miningMovement = false;
+    this._afkWalkPaused = false;
+    this._guiOwner = null;
+  }
+
+  // Bounded pathfinder walk injected into the bone collector. It must throw on
+  // failure: the collector treats a resolved promise as success. AFK is
+  // suspended through the same owner helper the mining module uses, and there
+  // is no raw setControlState fallback here.
+  async _automationWalkTo(coords) {
+    if (!coords || !Number.isFinite(Number(coords.x)) || !Number.isFinite(Number(coords.y))
+        || !Number.isFinite(Number(coords.z))) {
+      throw new Error('walkTo requires finite coordinates');
+    }
+    const raw = this.bot;
+    if (!raw || !raw.entity || !raw.entity.position) throw new Error('Bot is not spawned');
+    if (!raw.pathfinder || typeof raw.pathfinder.setGoal !== 'function') {
+      throw new Error('Pathfinder is unavailable');
+    }
+
+    let lib;
+    try {
+      lib = getPathfinder();
+    } catch (_) {
+      throw new Error('mineflayer-pathfinder is unavailable');
+    }
+    if (!lib || !lib.goals || typeof lib.goals.GoalNear !== 'function') {
+      throw new Error('Pathfinder goals are unavailable');
+    }
+
+    const miningWasActive = Boolean(this._automationModules
+      && this._automationModules.mineAndSell
+      && this._automationModules.mineAndSell.running);
+    syncMovementOwner(this, 'mining');
+    let timer = null;
+    const listeners = [];
+    try {
+      if (typeof lib.Movements === 'function' && typeof raw.pathfinder.setMovements === 'function') {
+        try {
+          const movements = new lib.Movements(raw);
+          movements.canDig = true;
+          raw.pathfinder.setMovements(movements);
+        } catch (_) {
+          // Keep pathfinder's existing movements; the goal still works.
+        }
+      }
+
+      await new Promise((resolve, reject) => {
+        let done = false;
+        const cleanup = () => {
+          for (const [event, handler] of listeners) {
+            try { raw.removeListener(event, handler); } catch (_) {}
+          }
+          listeners.length = 0;
+          if (timer) { clearTimeout(timer); timer = null; }
+        };
+        const finish = (error) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          if (error) reject(error);
+          else resolve();
+        };
+        const onGoal = () => finish();
+        const onPath = (update) => {
+          if (update && (update.status === 'noPath' || update.status === 'timeout')) {
+            finish(new Error(`path ${update.status}`));
+          }
+        };
+        const onStop = () => finish(new Error('path stopped'));
+
+        listeners.push(['goal_reached', onGoal], ['path_update', onPath], ['path_stop', onStop]);
+        for (const [event, handler] of listeners) {
+          try { raw.on(event, handler); } catch (_) {}
+        }
+
+        timer = setTimeout(() => finish(new Error('walkTo timeout')), 15000);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+
+        try {
+          raw.pathfinder.setGoal(new lib.goals.GoalNear(coords.x, coords.y, coords.z, 1));
+        } catch (error) {
+          finish(error);
+        }
+      });
+    } finally {
+      if (timer) { clearTimeout(timer); timer = null; }
+      try { raw.pathfinder.setGoal(null); } catch (_) {}
+      try { if (typeof raw.pathfinder.stop === 'function') raw.pathfinder.stop(); } catch (_) {}
+      syncMovementOwner(this, miningWasActive ? 'mining' : 'afk');
+    }
+  }
+
   // ── lifecycle ──
   start() {
     if (this.wanted && this.bot) return;
@@ -911,6 +1157,7 @@ class ManagedBot {
     this.wanted = false;
     this._clearTimers();
     this._stopAfk();
+    this._stopAutomation();
     this._verifying = false;
     try { if (this.bot) this.bot.quit(reason); } catch (_) {}
     this.bot = null;
@@ -1162,6 +1409,7 @@ class ManagedBot {
       // runs without anyone touching the dashboard.
       this._scheduleAutoAfk();
       this._startAliveWatch();
+      this._syncAutomation();
       this._refresh(true);
       this._later(() => this._maybeEat(), 2600);
       this._scheduleSwitchFallback();
@@ -1304,6 +1552,7 @@ class ManagedBot {
       if (!live()) return;
       this._clearTimers();
       this._stopAfk();
+      this._stopAutomation();
       this._verifying = false;
       // A tunnel can fail in two ways: it never completes the Minecraft
       // handshake, or the server drops the session with a backend internal
@@ -1452,6 +1701,10 @@ class ManagedBot {
   // ── trusted-player TPA → /tpaaccept RO0MII → Confirm GUI ──
   // This server needs the player name: plain /tpaccept does nothing.
   _maybeAcceptTpa(message) {
+    // Bot-level ownership gate. A killer bot (or a bot with no TPA owner) must
+    // never also drive the trusted RO0MII clicker. syncTpaOwner() is the only
+    // writer of these flags.
+    if (this._tpaQueueBlocked || this._tpaOwner === 'killer' || this._tpaOwner === 'none') return;
     if (!this.bot || !this.bot.player || this.status !== 'online' || !this.loggedIn) return;
     if (now() - this._lastTpaAcceptAt < 15000) return;
     const text = tpaNorm(message);
@@ -2038,6 +2291,23 @@ class ManagedBot {
       }
     }
 
+    // Automation modules own one GUI at a time. Forward the exact window only
+    // to the module named by `_guiOwner`; GuiManager never owns a window and
+    // must not receive this event. An owned GUI stops the AFK clicker below so
+    // two automation paths cannot click the same window.
+    const automationOwner = this._guiOwner;
+    if (automationOwner === 'boneCollector'
+        || automationOwner === 'inventoryCleaner'
+        || automationOwner === 'tpKiller') {
+      const module = this._automationModules && this._automationModules[automationOwner];
+      if (module && typeof module.onWindowOpen === 'function') {
+        try { module.onWindowOpen(window); } catch (e) {
+          this.addLog('warn', `Automation GUI handler failed: ${e.message || e}`);
+        }
+      }
+      return;
+    }
+
     if (now() > this._afkClickUntil) return;
     this._afkClickUntil = 0;
     this.addLog('info', `AFK GUI opened${title ? `: ${title.slice(0, 60)}` : ''} — clicking slot 1 in 0.4s.`);
@@ -2325,6 +2595,23 @@ class ManagedBot {
       this.addLog('info', 'Connection settings changed — restarting bot.');
       this.restart();
     } else {
+      // Apply automation toggles/config changes to the live module instances.
+      // Restart modules whose start-time config changed; the others follow the
+      // canonical flags through _syncAutomation().
+      if (this.bot) {
+        const modules = this._automationModules;
+        if (modules) {
+          if (modules.mineAndSell && modules.mineAndSell.running
+              && ['mineAndSell', 'mineBlock', 'mineRadius'].some((k) => k in automationPatch)) {
+            modules.mineAndSell.stop();
+          }
+          if (modules.boneCollector && modules.boneCollector.running
+              && ['boneCollector', 'boneSpawner', 'boneChest', 'boneSlot', 'boneDelayMs'].some((k) => k in automationPatch)) {
+            modules.boneCollector.stop();
+          }
+        }
+        this._syncAutomation();
+      }
       this.emit();
     }
   }
@@ -2644,7 +2931,7 @@ function broadcastGroups() {
 // auto-learned AFK arena take part, in dashboard order.
 function tpaQueueBots() {
   if (!manager) return [];
-  return Array.from(manager.bots.values()).filter((b) => isTpaQueueBot({
+  return Array.from(manager.bots.values()).filter((b) => !b._tpaQueueBlocked && isTpaQueueBot({
     wanted: b.wanted,
     status: b.status,
     loggedIn: b.loggedIn,
@@ -2688,7 +2975,7 @@ function runTpaQueueStep() {
   }
   const bot = manager.bots.get(q.ids[q.index]);
   q.index += 1;
-  if (!bot || !isTpaQueueBot({
+  if (!bot || bot._tpaQueueBlocked || !isTpaQueueBot({
     wanted: bot.wanted,
     status: bot.status,
     loggedIn: bot.loggedIn,
@@ -3347,7 +3634,27 @@ async function handleApi(req, res, url) {
         else if (action === 'walk') { bot.walkNow(!!body.debug); }
         else if (action === 'switch') { bot.switchNow(); }
         else if (action === 'login') { bot.loginNow(); }
-        else if (action === 'chat') { bot.sendChat(String(body.message || '')); }
+        else if (action === 'chat') {
+          const text = String(body.message || '');
+          // Global aliases expand only on this explicit panel path. An alias
+          // may point at an automation command or at ordinary /game chat.
+          let commandText = text;
+          try { commandText = aliasManager.resolve(text); } catch (_) {}
+          // Panel-only automation path: parse before sendChat and never let a
+          // handled command fall through as game chat. In-game chat never
+          // reaches this router (see _onMessage).
+          const routed = routePanelCommand(commandText);
+          if (routed.handled) {
+            if (routed.action !== 'repeat') bot._lastPanelCommand = text;
+            await executeAutomationCommand(bot, routed, {
+              profiles: profileManager,
+              aliases: aliasManager,
+              save: saveConfigs,
+            });
+          } else {
+            bot.sendChat(commandText);
+          }
+        }
         else if (action === 'auto-eat') {
           bot.autoEat = !bot.autoEat;
           bot._eatWarned = false;
