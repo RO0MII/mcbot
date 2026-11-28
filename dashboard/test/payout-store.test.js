@@ -300,3 +300,138 @@ test('loadPayoutStore merges defaults deeply and survives junk', () => {
   fs.writeFileSync(file, '{ not json');
   assert.deepEqual(loadPayoutStore(file), PAYOUT_DEFAULTS);
 });
+
+test('loadPayoutStore throws on real read errors instead of clobbering', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'payout-store-'));
+  assert.throws(
+    () => loadPayoutStore(dir),
+    (err) => err && err.code === 'EISDIR',
+  );
+});
+
+test('loadPayoutStore maps an unknown claim status to reverted', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'payout-store-')), 'payout.json');
+  fs.writeFileSync(file, JSON.stringify({
+    claims: [{ id: 'c1', discordId: 'd1', mcName: 'Alice', amount: 10, status: 'mystery' }],
+  }));
+  const loaded = loadPayoutStore(file);
+  assert.equal(loaded.claims[0].status, 'reverted');
+});
+
+// ── Fix round 1 ─────────────────────────────────────────────────────────────
+
+test('paid claims free duplicate slots for a later payout', () => {
+  const store = { payoutBotId: 'b_1', claims: [] };
+  assert.deepEqual(
+    directPay(store, { mcName: 'Bob', amount: 10, payerOnline: false }),
+    { ok: false, error: 'payer-offline' },
+  );
+  flushQueuedClaims(store, () => true);
+  assert.equal(store.claims[0].status, 'paid');
+
+  // Same MC name and same synthetic Discord id may claim again next cycle.
+  const again = directPay(store, { mcName: 'bob', amount: 10, payerOnline: false });
+  assert.deepEqual(again, { ok: false, error: 'payer-offline' });
+  assert.equal(store.claims.length, 2);
+  assert.equal(store.claims[1].status, 'queued');
+
+  const other = { payoutBotId: 'b_1', claims: [] };
+  const first = createClaim(other, { discordId: 'd1', mcName: 'Alice', amount: 10 });
+  flushQueuedClaims(other, () => true);
+  assert.equal(other.claims[0].status, 'paid');
+  assert.equal(createClaim(other, { discordId: 'D1 ', mcName: ' alice ', amount: 10 }).ok, true);
+  assert.notEqual(first.claim.id, other.claims[1].id);
+});
+
+test('revertClaim force cancels a stranded paying claim but never a paid one', () => {
+  const store = {
+    payoutBotId: 'b_1',
+    claims: [
+      { id: 'c1', mcName: 'Alice', amount: 10, status: 'paying' },
+      { id: 'c2', mcName: 'Bob', amount: 10, status: 'paid' },
+    ],
+  };
+  assert.deepEqual(revertClaim(store, 'c1', 'stuck'), { ok: false, error: 'in-flight' });
+  assert.equal(store.claims[0].status, 'paying');
+
+  const forced = revertClaim(store, 'c1', 'stuck after crash', { force: true });
+  assert.equal(forced.ok, true);
+  assert.equal(store.claims[0].status, 'reverted');
+  assert.equal(store.claims[0].reason, 'stuck after crash');
+
+  const paidForce = revertClaim(store, 'c2', 'nope', { force: true });
+  assert.deepEqual(paidForce, { ok: false, error: 'already-paid' });
+  assert.equal(store.claims[1].status, 'paid');
+});
+
+test('directPay offline queues names containing internal whitespace', () => {
+  const store = { payoutBotId: 'b_1', claims: [] };
+  assert.deepEqual(
+    directPay(store, { mcName: 'John Doe', amount: 10, payerOnline: false }),
+    { ok: false, error: 'payer-offline' },
+  );
+  assert.equal(store.claims.length, 1);
+  assert.match(store.claims[0].discordId, /^direct:[0-9a-f]{40}$/);
+  assert.ok(store.claims[0].discordId.length <= 64);
+});
+
+test('repeat offline directPay reports payer-offline without double-queueing', () => {
+  const store = { payoutBotId: 'b_1', claims: [] };
+  assert.deepEqual(
+    directPay(store, { mcName: 'Bob', amount: 10, payerOnline: false }),
+    { ok: false, error: 'payer-offline' },
+  );
+  assert.deepEqual(
+    directPay(store, { mcName: 'bob', amount: 20, payerOnline: false }),
+    { ok: false, error: 'payer-offline' },
+  );
+  assert.equal(store.claims.length, 1);
+  assert.equal(store.claims[0].amount, 10);
+});
+
+test('flushQueuedClaims serializes thenable sends', async () => {
+  const store = {
+    payoutBotId: 'b_1',
+    claims: [
+      { id: 'c1', mcName: 'Alice', amount: 10, status: 'queued' },
+      { id: 'c2', mcName: 'Bob', amount: 10, status: 'queued' },
+    ],
+  };
+  const order = [];
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+
+  const run = flushQueuedClaims(store, (name) => {
+    order.push(`start:${name}`);
+    if (name === 'Alice') {
+      return first.then(() => {
+        order.push('end:Alice');
+        return true;
+      });
+    }
+    return Promise.resolve().then(() => {
+      order.push('end:Bob');
+      return true;
+    });
+  });
+
+  assert.equal(typeof run.then, 'function');
+  assert.deepEqual(order, ['start:Alice'], 'second send waits for the first');
+  releaseFirst();
+  const summary = await run;
+  assert.deepEqual(order, ['start:Alice', 'end:Alice', 'start:Bob', 'end:Bob']);
+  assert.deepEqual(summary, { sent: 2, failed: 0 });
+  assert.equal(store.claims[0].status, 'paid');
+  assert.equal(store.claims[1].status, 'paid');
+});
+
+test('flushQueuedClaims restores queued when a thenable rejects', async () => {
+  const store = {
+    payoutBotId: 'b_1',
+    claims: [{ id: 'c1', mcName: 'Alice', amount: 10, status: 'queued' }],
+  };
+  const summary = await flushQueuedClaims(store, () => Promise.reject(new Error('discord down')));
+  assert.equal(store.claims[0].status, 'queued');
+  assert.match(store.claims[0].lastError, /discord down/);
+  assert.deepEqual(summary, { sent: 0, failed: 1 });
+});

@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 /**
  * Payout store for BananaMoney.
@@ -139,6 +140,12 @@ function nextClaimId() {
   return `c_${Date.now().toString(36)}_${claimSeq.toString(36)}`;
 }
 
+// Stable, whitespace-free synthetic id for direct payouts (47 chars), so MC
+// names with internal spaces still pass normalizeDiscordId().
+function directClaimDiscordId(mcName) {
+  return `direct:${crypto.createHash('sha1').update(claimKey(mcName)).digest('hex')}`;
+}
+
 // ── Store load / save ───────────────────────────────────────────────────────
 
 function normalizeDiscord(raw) {
@@ -164,7 +171,7 @@ function normalizeClaim(raw, index) {
     mcUsername: mcName,
     amount,
     source: text(raw.source, 32),
-    status: CLAIM_STATUSES.has(raw.status) ? raw.status : 'queued',
+    status: CLAIM_STATUSES.has(raw.status) ? raw.status : 'reverted',
     createdAt: text(raw.createdAt, 40) || null,
     paidAt: text(raw.paidAt, 40) || null,
     revertedAt: text(raw.revertedAt, 40) || null,
@@ -216,12 +223,23 @@ function normalizePayoutStore(raw) {
 
 /** Read the payout store, returning defaults when the file is missing/junk. */
 function loadPayoutStore(file) {
+  let raw;
   try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return normalizePayoutStore(raw);
-  } catch (_) {
-    return normalizePayoutStore(null);
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    // Only a missing file falls back to defaults. EACCES/EIO/etc. must surface
+    // so a later save cannot silently clobber an unreadable store.
+    if (err && err.code === 'ENOENT') return normalizePayoutStore(null);
+    throw err;
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    if (err instanceof SyntaxError) return normalizePayoutStore(null);
+    throw err;
+  }
+  return normalizePayoutStore(parsed);
 }
 
 /** Write the payout store atomically (temp file + rename), creating its dir. */
@@ -244,8 +262,10 @@ function savePayoutStore(file, data) {
 // ── Claims ──────────────────────────────────────────────────────────────────
 
 /**
- * Record a queued payout claim. Claims are one-per-Discord id and one-per-MC
- * name (case/whitespace-insensitive); reverted claims free their slot.
+ * Record a queued payout claim. Claims are one-outstanding-per-Discord id and
+ * one-outstanding-per-MC name (case/whitespace-insensitive). Only `queued` and
+ * `paying` claims occupy those slots; `paid` and `reverted` claims free both,
+ * so a user can be paid again in a later cycle.
  */
 function createClaim(store, input = {}) {
   if (!store || !Array.isArray(store.claims)) {
@@ -261,7 +281,7 @@ function createClaim(store, input = {}) {
   const discordKey = claimKey(discordId);
   const mcKey = claimKey(mcName);
   for (const existing of store.claims) {
-    if (!existing || existing.status === 'reverted') continue;
+    if (!existing || (existing.status !== 'queued' && existing.status !== 'paying')) continue;
     if (discordKey && claimKey(existing.discordId) === discordKey) {
       return { ok: false, claim: null, error: 'duplicate-discord-id' };
     }
@@ -291,8 +311,9 @@ function createClaim(store, input = {}) {
 
 /**
  * Single immediate payout. With `payerOnline === false` the payment is stored
- * as one queued claim for the designated payer; otherwise the caller performs
- * the direct payment and no claim is created.
+ * as one queued claim for the designated payer (or reuses the existing active
+ * claim) and always reports `payer-offline`; otherwise the caller performs the
+ * direct payment and no claim is created.
  */
 function directPay(store, input = {}) {
   const mcName = normalizeMcName(input.mcName);
@@ -302,12 +323,16 @@ function directPay(store, input = {}) {
 
   if (input.payerOnline === false) {
     const result = createClaim(store, {
-      discordId: `direct:${claimKey(mcName)}`,
+      discordId: directClaimDiscordId(mcName),
       mcName,
       amount,
       source: 'direct',
     });
-    if (!result.ok) return { ok: false, error: result.error };
+    if (!result.ok && result.error !== 'duplicate-discord-id' && result.error !== 'duplicate-mc-name') {
+      return { ok: false, error: result.error };
+    }
+    // An existing active claim already covers this user; never double-queue,
+    // and always report the offline payer so the caller can retry online.
     return { ok: false, error: 'payer-offline' };
   }
   return { ok: true, error: null };
@@ -342,7 +367,6 @@ function flushQueuedClaims(store, sendPay) {
   if (typeof sendPay !== 'function') throw new TypeError('sendPay must be a function');
 
   const queued = store.claims.filter((claim) => claim && claim.status === 'queued');
-  const pending = [];
   const summary = { sent: 0, failed: 0 };
   let sent = 0;
   let failed = 0;
@@ -360,48 +384,57 @@ function flushQueuedClaims(store, sendPay) {
     summary.failed = failed;
   };
 
-  for (const claim of queued) {
-    if (claim.status !== 'queued') continue;
-    claim.status = 'paying';
-    claim.attempts = (Number(claim.attempts) || 0) + 1;
-    claim.lastError = '';
-    let result;
-    try {
-      result = sendPay(claim.mcName || claim.mcUsername, claim.amount, claim);
-    } catch (err) {
-      settle(claim, false, err);
-      continue;
+  // Run synchronously until the first thenable. After that, remaining claims
+  // are sent strictly one at a time: the next send starts only once the prior
+  // thenable settles. Returns a Promise only when a thenable was seen.
+  let index = 0;
+  const step = () => {
+    while (index < queued.length) {
+      const claim = queued[index];
+      index += 1;
+      if (!claim || claim.status !== 'queued') continue;
+      claim.status = 'paying';
+      claim.attempts = (Number(claim.attempts) || 0) + 1;
+      claim.lastError = '';
+      let result;
+      try {
+        result = sendPay(claim.mcName || claim.mcUsername, claim.amount, claim);
+      } catch (err) {
+        settle(claim, false, err);
+        continue;
+      }
+      if (result && typeof result.then === 'function') {
+        return Promise.resolve(result).then(
+          (ok) => { settle(claim, ok === true); return step(); },
+          (err) => { settle(claim, false, err); return step(); },
+        );
+      }
+      settle(claim, result === true);
     }
-    if (result && typeof result.then === 'function') {
-      pending.push(Promise.resolve(result).then(
-        (ok) => settle(claim, ok === true),
-        (err) => settle(claim, false, err),
-      ));
-      continue;
-    }
-    settle(claim, result === true);
-  }
+    return null;
+  };
 
-  summary.sent = sent;
-  summary.failed = failed;
-  if (pending.length) {
-    return Promise.all(pending).then(() => ({ sent: summary.sent, failed: summary.failed }));
+  const pending = step();
+  if (pending && typeof pending.then === 'function') {
+    return pending.then(() => ({ sent: summary.sent, failed: summary.failed }));
   }
   return summary;
 }
 
 /**
  * Admin cancellation only. Queries never revert a claim on a send failure, so
- * a failed payment stays queued and is retried by the next flush.
+ * a failed payment stays queued and is retried by the next flush. A claim
+ * stranded in `paying` by a crash can only be cancelled with an explicit
+ * `options.force === true`; `paid` claims can never be reverted.
  */
-function revertClaim(store, id, reason) {
+function revertClaim(store, id, reason, options = {}) {
   if (!store || !Array.isArray(store.claims)) return { ok: false, error: 'invalid-store' };
   const claimId = text(id, 100);
   if (!claimId) return { ok: false, error: 'invalid-id' };
   const claim = store.claims.find((entry) => entry && entry.id === claimId);
   if (!claim) return { ok: false, error: 'not-found' };
   if (claim.status === 'paid') return { ok: false, error: 'already-paid' };
-  if (claim.status === 'paying') return { ok: false, error: 'in-flight' };
+  if (claim.status === 'paying' && options.force !== true) return { ok: false, error: 'in-flight' };
   claim.status = 'reverted';
   claim.reason = text(reason, 200);
   claim.revertedAt = new Date().toISOString();
