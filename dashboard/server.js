@@ -77,6 +77,11 @@ const {
   savedSpotNeedsTpa,
 } = require('./tpa-place');
 const connectGate = require('./connect-gate');
+const {
+  AUTOMATION_DEFAULTS,
+  normalizeAutomation,
+  automationPublic,
+} = require('./automation');
 const { Vec3 } = require('vec3');
 
 // Light bot profile: fewer plugins, fewer chunks, lower RAM/CPU per bot.
@@ -367,6 +372,8 @@ class ManagedBot {
     this.reswitch = !!cfg.reswitch;
     this.desiredOn = !!cfg.desiredOn;
     this.groupIds = Array.isArray(cfg.groupIds) ? cfg.groupIds.slice(0, 50) : [];
+    // Per-bot automation config. Defaults are all-off; see automation/config.js.
+    this._automation = normalizeAutomation(cfg.automation);
 
     // ── runtime ──
     this.bot = null;
@@ -550,6 +557,7 @@ class ManagedBot {
       reswitch: this.reswitch,
       desiredOn: this.desiredOn,
       groupIds: this.groupIds.slice(),
+      automation: automationPublic(this._automation),
       createdAt: this.createdAt,
       status: this.status,
       statusText: this.statusText,
@@ -609,6 +617,7 @@ class ManagedBot {
       reswitch: this.reswitch,
       desiredOn: this.desiredOn,
       groupIds: this.groupIds.slice(),
+      automation: normalizeAutomation(this._automation),
       createdAt: this.createdAt,
       arenaHome: this._arenaHome,
       arenaHomePlaced: !!this._arenaHomePlaced,
@@ -2302,6 +2311,16 @@ class ManagedBot {
     if (patch.autoEat !== undefined) this.autoEat = !!patch.autoEat;
     if (patch.reswitch !== undefined) this.reswitch = !!patch.reswitch;
     if (patch.groupIds !== undefined && Array.isArray(patch.groupIds)) this.groupIds = patch.groupIds.slice(0, 50);
+    const automationPatch = {};
+    for (const key of Object.keys(AUTOMATION_DEFAULTS)) {
+      if (patch[key] !== undefined) automationPatch[key] = patch[key];
+    }
+    if (patch.automation && typeof patch.automation === 'object' && !Array.isArray(patch.automation)) {
+      Object.assign(automationPatch, patch.automation);
+    }
+    if (Object.keys(automationPatch).length) {
+      this._automation = normalizeAutomation(Object.assign({}, this._automation, automationPatch));
+    }
     if (connectionChanged && (this.wanted || this.status === 'online')) {
       this.addLog('info', 'Connection settings changed — restarting bot.');
       this.restart();
@@ -2314,6 +2333,22 @@ class ManagedBot {
 // ─────────────────────────────────────────────────────────────────────────────
 // Config validation + persistence
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Automation config may arrive nested (`automation`) or as the canonical
+// top-level fields used by older records. Merge both shapes; the nested object
+// wins when a record has both.
+function automationFields(rec) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return {};
+  const out = {};
+  for (const key of Object.keys(AUTOMATION_DEFAULTS)) {
+    if (rec[key] !== undefined) out[key] = rec[key];
+  }
+  if (rec.automation && typeof rec.automation === 'object' && !Array.isArray(rec.automation)) {
+    Object.assign(out, rec.automation);
+  }
+  return out;
+}
+
 function normalizeConfig(input, existing) {
   const src = Object.assign({}, existing || {}, input || {});
   const name = clean(src.name, 16).trim();
@@ -2347,6 +2382,11 @@ function normalizeConfig(input, existing) {
     autoEat: src.autoEat !== false,
     reswitch: !!src.reswitch,
     groupIds: Array.isArray(src.groupIds) ? src.groupIds.filter((id) => typeof id === 'string').slice(0, 50) : [],
+    automation: normalizeAutomation(Object.assign(
+      {},
+      automationFields(existing),
+      automationFields(input),
+    )),
   };
 }
 
