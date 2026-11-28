@@ -7,16 +7,17 @@
  * vault (`/pv 1`) with shift-clicks, then closes the window. The module is
  * default-off and never opens a GUI while another automation module owns it.
  *
- * Task 7 owns lifecycle and the bot's `_guiOwner` field. This module claims
- * that field only for the short time it needs a window, and releases it again
- * after closing. `GUI_OWNER` is the canonical owner name Task 7 should route
- * `windowOpen` events to.
+ * Task 7 owns lifecycle and the canonical `bot._guiOwner` string. This module
+ * claims that field only around its own open, releases it after closing or
+ * after an open timeout, and never overwrites another owner. `GUI_OWNER` is
+ * the value Task 7 routes `windowOpen` events for.
  */
 
 const { normalizeAutomation } = require('./config');
 
 const GUI_OWNER = 'inventoryCleaner';
 const CLEAN_COOLDOWN_MS = 26000;
+const OPEN_TIMEOUT_MS = 5000;
 const SHIFT_SETTLE_MS = 300;
 const DEFAULT_TICK_MS = 1000;
 
@@ -51,27 +52,14 @@ function nextCleanStep(state) {
   return 'open';
 }
 
-function readGuiOwner(bot) {
-  if (!bot || typeof bot !== 'object') return undefined;
-  // A wrapper may declare `_guiOwner` in its constructor (undefined) while the
-  // real owner lives on the raw mineflayer client, so only stop on a value.
-  if (Object.prototype.hasOwnProperty.call(bot, '_guiOwner') && bot._guiOwner !== undefined) {
-    return bot._guiOwner;
-  }
-  if (Object.prototype.hasOwnProperty.call(bot, 'guiOwner') && bot.guiOwner !== undefined) {
-    return bot.guiOwner;
-  }
-  if (bot.bot && bot.bot !== bot) return readGuiOwner(bot.bot);
-  return undefined;
+// Canonical ownership is Task 7's `bot._guiOwner` string.
+function guiOwnerName(bot) {
+  if (!bot || typeof bot !== 'object') return '';
+  return typeof bot._guiOwner === 'string' ? bot._guiOwner : '';
 }
 
 function isGuiOwner(bot) {
-  const current = readGuiOwner(bot);
-  if (current == null || current === '') return false;
-  if (current === GUI_OWNER) return true;
-  return typeof current === 'object'
-    && current.constructor
-    && current.constructor.name === 'InventoryCleaner';
+  return guiOwnerName(bot) === GUI_OWNER;
 }
 
 function guessContainerSlots(type) {
@@ -91,15 +79,18 @@ class InventoryCleaner {
     this._tickMs = Number.isFinite(Number(opts.tickMs)) && Number(opts.tickMs) > 0
       ? Number(opts.tickMs)
       : DEFAULT_TICK_MS;
+    this._log = typeof opts.log === 'function' ? opts.log : null;
     this._running = false;
     this._timer = null;
     this._bot = null;
     this._cfg = null;
     this._window = null;
     this._attemptedAt = 0;
+    this._openAt = 0;
     this._shifted = false;
     this._closeAt = 0;
-    this._lastStep = 'wait';
+    this._busy = false;
+    this._lastClickFailures = 0;
   }
 
   // Default-off. Calling start twice keeps the single interval and returns true.
@@ -113,11 +104,16 @@ class InventoryCleaner {
     this._running = true;
     this._window = null;
     this._attemptedAt = 0;
+    this._openAt = 0;
     this._shifted = false;
     this._closeAt = 0;
+    this._busy = false;
+    this._lastClickFailures = 0;
 
-    this.tick(Date.now());
-    this._timer = setInterval(() => this.tick(Date.now()), this._tickMs);
+    this.tick(Date.now()).catch(() => {});
+    this._timer = setInterval(() => {
+      this.tick(Date.now()).catch(() => {});
+    }, this._tickMs);
     if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
     return true;
   }
@@ -127,16 +123,18 @@ class InventoryCleaner {
     this._window = null;
     this._shifted = false;
     this._closeAt = 0;
+    this._openAt = 0;
     if (window) this._closeWindow(window);
     this._releaseGui();
 
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
     this._running = false;
+    this._busy = false;
     this._bot = null;
     this._cfg = null;
     this._attemptedAt = 0;
-    this._lastStep = 'wait';
+    this._lastClickFailures = 0;
   }
 
   // Task 7 forwards windowOpen only to the current owner; the ownership check
@@ -146,29 +144,50 @@ class InventoryCleaner {
     if (!this._running || !this._bot || !window) return false;
     if (!this._isGuiOwner()) return false;
     this._window = window;
+    this._openAt = 0;
     this._shifted = false;
     this._closeAt = 0;
     return true;
   }
 
-  tick(now) {
-    if (!this._running || !this._bot) return 'wait';
+  async tick(now) {
+    if (!this._running || !this._bot || this._busy) return 'wait';
     const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    const raw = this._rawBot();
 
-    let window = this._window;
-    if (window && !this._isWindowCurrent(window)) {
+    // A window that the server already replaced or closed is not ours anymore.
+    if (this._window && !this._isWindowCurrent(this._window)) {
       this._window = null;
-      window = null;
       this._shifted = false;
       this._closeAt = 0;
+    }
+
+    // Adopt a window that appeared while the event path had no reference, but
+    // only while this module actually owns the GUI.
+    if (!this._window && this._isGuiOwner() && raw && raw.currentWindow) {
+      this._window = raw.currentWindow;
+      this._openAt = 0;
+    }
+
+    // `/pv 1` never produced a window: give ownership back and back off so a
+    // broken command cannot hold the GUI forever.
+    if (!this._window && this._openAt && at - this._openAt >= OPEN_TIMEOUT_MS) {
+      this._openAt = 0;
+      this._attemptedAt = at;
+      this._releaseGui();
+      return 'wait';
+    }
+
+    if (!this._window && !this._openAt && this._isGuiOwner()) {
       this._releaseGui();
     }
 
-    // Shift-clicks are sent as a batch; give the server a moment to apply them
-    // before closing so the last item is not lost with the window.
+    const window = this._window;
+
+    // Shift-clicks are awaited as a batch; give the server a moment to apply
+    // them before closing so the last item is not lost with the window.
     if (window && this._shifted) {
       if (at >= this._closeAt) return this._finishClose(window, at);
-      this._lastStep = 'wait';
       return 'wait';
     }
 
@@ -181,10 +200,8 @@ class InventoryCleaner {
       attemptedAt: this._attemptedAt,
       now: at,
     });
-    this._lastStep = step;
 
     if (step === 'open') {
-      const raw = this._rawBot();
       if (raw && raw.currentWindow) return 'wait';
       if (inventory && !inventory.some(shouldVaultItem)) {
         this._releaseGui();
@@ -192,18 +209,32 @@ class InventoryCleaner {
       }
       if (!this._claimGui()) return 'wait';
       if (!this._send('/pv 1')) {
+        this._attemptedAt = at;
         this._releaseGui();
         return 'wait';
       }
       this._attemptedAt = at;
+      this._openAt = at;
       return 'open';
     }
 
     if (step === 'shift') {
       if (!this._isGuiOwner()) return 'wait';
-      for (const entry of entries) this._click(entry.index);
+      this._busy = true;
+      let failures = 0;
+      try {
+        const results = await Promise.all(entries.map((entry) => this._click(entry.index)));
+        failures = results.reduce((count, ok) => count + (ok ? 0 : 1), 0);
+      } finally {
+        this._busy = false;
+      }
+      this._lastClickFailures = failures;
+      if (failures > 0) this._reportFailure(`inventory cleaner: ${failures} shift-click(s) failed`);
+
+      if (!this._running || !this._window || !this._isGuiOwner()) return 'wait';
+      if (!this._isWindowCurrent(this._window)) return 'wait';
       this._shifted = true;
-      this._closeAt = at + SHIFT_SETTLE_MS;
+      this._closeAt = Date.now() + SHIFT_SETTLE_MS;
       return 'shift';
     }
 
@@ -216,37 +247,40 @@ class InventoryCleaner {
       // Keep the window and ownership: a failed close must not make our own
       // open window look foreign on the next tick. Retry after the settle delay.
       this._closeAt = at + SHIFT_SETTLE_MS;
-      this._lastStep = 'close';
       return 'close';
     }
     this._window = null;
     this._shifted = false;
     this._closeAt = 0;
+    this._openAt = 0;
     this._attemptedAt = at;
     this._releaseGui();
-    this._lastStep = 'close';
     return 'close';
   }
 
+  _reportFailure(message) {
+    if (this._log) {
+      try { this._log('warn', message); } catch (_) {}
+      return;
+    }
+    try { console.warn(message); } catch (_) {}
+  }
+
   _isGuiOwner() {
-    return readGuiOwner(this._bot) === this || isGuiOwner(this._bot);
+    return isGuiOwner(this._bot);
   }
 
   _claimGui() {
     if (!this._bot) return false;
-    const current = readGuiOwner(this._bot);
-    if (current != null && current !== '' && !this._isGuiOwner()) return false;
+    const current = guiOwnerName(this._bot);
+    if (current && current !== GUI_OWNER) return false;
     this._writeGuiOwner(GUI_OWNER);
-    return true;
+    return this._isGuiOwner();
   }
 
   _writeGuiOwner(owner) {
-    const bot = this._bot;
-    if (!bot || typeof bot !== 'object') return;
-    try { bot._guiOwner = owner; } catch (_) {}
-    if (bot.bot && bot.bot !== bot) {
-      try { bot.bot._guiOwner = owner; } catch (_) {}
-    }
+    if (!this._bot || typeof this._bot !== 'object') return;
+    try { this._bot._guiOwner = owner; } catch (_) {}
   }
 
   _releaseGui() {
@@ -263,8 +297,7 @@ class InventoryCleaner {
 
   _isWindowCurrent(window) {
     const raw = this._rawBot();
-    if (!raw) return false;
-    return !raw.currentWindow || raw.currentWindow === window;
+    return Boolean(raw && raw.currentWindow === window);
   }
 
   _inventoryItems() {
@@ -314,12 +347,12 @@ class InventoryCleaner {
     return false;
   }
 
-  _click(slot) {
+  async _click(slot) {
     const raw = this._rawBot();
     if (!raw || typeof raw.clickWindow !== 'function') return false;
     try {
       const result = raw.clickWindow(slot, 0, 1); // button 0, mode 1 = shift-click
-      if (result && typeof result.catch === 'function') result.catch(() => {});
+      if (result && typeof result.then === 'function') await result;
       return true;
     } catch (_) {
       return false;
@@ -341,6 +374,7 @@ class InventoryCleaner {
 module.exports = {
   GUI_OWNER,
   CLEAN_COOLDOWN_MS,
+  OPEN_TIMEOUT_MS,
   SHIFT_SETTLE_MS,
   shouldVaultItem,
   nextCleanStep,
