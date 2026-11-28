@@ -427,6 +427,7 @@ const state = {
   aliases: null,
   discord: new Map(),
   payout: null,
+  _payBusy: false,
 };
 
 /* ── api ── */
@@ -1323,6 +1324,7 @@ const QUICK_COMMANDS = [
   { cmd: '!close', label: 'Close', hint: 'Close the open GUI', gui: true },
 ];
 const QUICK_WHITELIST = QUICK_COMMANDS.map((q) => q.cmd);
+const QUICK_GUI_COMMANDS = { '!gui': 1, '!click': 1, '!shift': 1, '!close': 1 };
 function quickActionsHtml(bot) {
   const eff = automationEffective(bot.id);
   const guiOn = eff.guiManager === true;
@@ -1336,6 +1338,12 @@ function quickActionsHtml(bot) {
 function sendQuick(botId, cmd) {
   if (!botId || QUICK_WHITELIST.indexOf(cmd) === -1) return Promise.resolve();
   if (GUARDED_QUICK.test(cmd)) return Promise.resolve();
+  // Defense in depth: the buttons are hidden without the GUI manager module,
+  // but re-check the effective server config before sending.
+  if (QUICK_GUI_COMMANDS[cmd] && automationEffective(botId).guiManager !== true) {
+    toast('err', 'GUI manager off', 'Enable the GUI manager module to use ' + cmd + '.');
+    return Promise.resolve();
+  }
   return api('/api/bots/' + botId + '/chat', { method: 'POST', body: JSON.stringify({ message: cmd }) })
     .then(() => toast('ok', 'Sent', cmd))
     .catch((e) => toast('err', 'Send failed', e.message));
@@ -1470,7 +1478,7 @@ function aliasesManagerHtml() {
 }
 function payoutSummaryHtml(p) {
   const payer = findBot(p.payoutBotId);
-  return '<div class="pxstats payout-summary">'
+  return '<div class="pxstats payout-summary" data-f="payout-summary">'
     + '<div class="pxstat is-gold"><span>Balance</span><b>' + esc(fmtCompact(p.balance)) + '</b><em>' + esc(String(p.balance)) + '</em></div>'
     + '<div class="pxstat"><span>Total paid</span><b>' + esc(fmtCompact(p.totalPaid)) + '</b><em>' + esc(String(p.totalPaid)) + '</em></div>'
     + '<div class="pxstat"><span>Per payout</span><b>' + esc(p.payoutAmount) + '</b><em>amount string</em></div>'
@@ -1573,8 +1581,14 @@ function patchAliases() {
   if (pane && state.view === 'bot' && state.botId) pane.innerHTML = botScriptsPaneHtml(findBot(state.botId));
 }
 function patchPayout() {
+  // Patch only the live summary and claims table — the update/pay/Discord
+  // forms keep whatever the operator has half-typed.
   const root = $('#payout-root');
-  if (root && state.view === 'payout') root.innerHTML = payoutBodyHtml(state.payout);
+  if (!root || state.view !== 'payout' || !state.payout) return;
+  const summary = root.querySelector('[data-f="payout-summary"]');
+  if (summary) summary.outerHTML = payoutSummaryHtml(state.payout);
+  const claims = root.querySelector('[data-f="payout-claims"]');
+  if (claims) claims.innerHTML = claimsTableHtml(state.payout);
 }
 function patchDiscordFor(id) {
   const pane = $('#bp-scripts-root');
@@ -1935,7 +1949,7 @@ function handleAction(action, el) {
     if (action === 'refresh') { return api('/api/state').then((d) => { state.bots = Array.isArray(d.bots) ? d.bots : []; state.groups = Array.isArray(d.groups) ? d.groups : []; state.stats = d.stats || {}; renderAll(); toast('ok', 'Refreshed', 'State synced.'); }).catch((e) => toast('err', 'Refresh failed', e.message)); }
     if (action === 'bot-tab' && el) { switchBotTab(el.getAttribute('data-tab')); return Promise.resolve(); }
     if (action === 'quick' && id) { return sendQuick(id, el.getAttribute('data-cmd') || ''); }
-    if (action === 'automation-pick' && id) { setOpsBotId('automation', id); delete state.automationDraft[id]; patchOpsGroups(); const root = $('[data-f="ops-form-root"]'); if (root) root.innerHTML = automationFormHtml(opsBot('automation')); loadAutomation(id); return Promise.resolve(); }
+    if (action === 'automation-pick' && id) { setOpsBotId('automation', id); patchOpsGroups(); const root = $('[data-f="ops-form-root"]'); if (root) root.innerHTML = automationFormHtml(opsBot('automation')); loadAutomation(id); return Promise.resolve(); }
     if (action === 'scripts-pick' && id) { setOpsBotId('scripts', id); patchOpsGroups(); loadScripts(id); return Promise.resolve(); }
     if (action === 'group-collapse' && id) { state.groupOpen[id] = state.groupOpen[id] === false; patchOpsGroups(); return Promise.resolve(); }
     if (action === 'group-sort') { state.groupSort = state.groupSort === 'name' ? 'running' : (state.groupSort === 'running' ? 'status' : 'name'); patchOpsGroups(); return Promise.resolve(); }
@@ -2119,21 +2133,35 @@ function submitPayoutUpdate() {
 async function submitPayoutPay() {
   const form = $('[data-payout-pay]');
   if (!form) return;
-  const get = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? String(el.value || '').trim() : ''; };
-  const mcName = get('mcName');
-  const amount = get('amount');
-  if (!mcName) { toast('err', 'Payout not sent', 'A Minecraft username is required.'); return; }
-  const body = { action: 'pay', mcName: mcName };
-  if (amount) body.amount = amount;
-  // 200 paid · 202 queued · 409 pending-claim · 400 refused (e.g. insufficient balance)
-  const res = await api('/api/payout', { method: 'POST', body: JSON.stringify(body), raw: true });
-  const d = res.data || {};
-  if (res.status === 200 && d.paid) toast('ok', 'Payout sent', mcName + ' · ' + d.amount);
-  else if (res.status === 202) toast('info', 'Payout queued', mcName + ' · ' + (d.error === 'payer-offline' ? 'payer bot is offline' : 'sender busy — the claim will flush'));
-  else if (res.status === 409) toast('err', 'Pending claim', mcName + ' already has an active claim (' + (d.claim && d.claim.status ? d.claim.status : 'queued') + ').');
-  else if (!res.ok) toast('err', 'Payout failed', d.error || 'Request failed (' + res.status + ').');
-  else toast('ok', 'Payout', 'Done.');
-  loadPayout();
+  // One click = one request: a paid payout creates no claim, so the server's
+  // pending-claim guard cannot catch a rapid double-click. Guard locally and
+  // keep the submit button disabled until the request settles.
+  if (state._payBusy) return;
+  const btn = form.querySelector('[data-action="payout-pay"]');
+  state._payBusy = true;
+  if (btn) btn.disabled = true;
+  try {
+    const get = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? String(el.value || '').trim() : ''; };
+    const mcName = get('mcName');
+    const amount = get('amount');
+    if (!mcName) { toast('err', 'Payout not sent', 'A Minecraft username is required.'); return; }
+    const body = { action: 'pay', mcName: mcName };
+    if (amount) body.amount = amount;
+    // 200 paid · 202 queued · 409 pending-claim · 400 refused (e.g. insufficient balance)
+    const res = await api('/api/payout', { method: 'POST', body: JSON.stringify(body), raw: true });
+    const d = res.data || {};
+    if (res.status === 200 && d.paid) toast('ok', 'Payout sent', mcName + ' · ' + d.amount);
+    else if (res.status === 202) toast('info', 'Payout queued', mcName + ' · ' + (d.error === 'payer-offline' ? 'payer bot is offline' : 'sender busy — the claim will flush'));
+    else if (res.status === 409) toast('err', 'Pending claim', mcName + ' already has an active claim (' + (d.claim && d.claim.status ? d.claim.status : 'queued') + ').');
+    else if (!res.ok) toast('err', 'Payout failed', d.error || 'Request failed (' + res.status + ').');
+    else toast('ok', 'Payout', 'Done.');
+    loadPayout();
+  } catch (e) {
+    toast('err', 'Payout failed', e.message);
+  } finally {
+    state._payBusy = false;
+    if (btn) btn.disabled = false;
+  }
 }
 async function submitDiscordForm(form) {
   const botId = form.getAttribute('data-bot-id') || '';
@@ -2158,9 +2186,12 @@ function onAutomationEvent(d) {
   if (!d || !d.botId || !d.automation) return;
   state.automation.set(d.botId, d.automation);
   if (state.automationDraft[d.botId]) {
-    // The operator is editing; fold the server value in but keep the draft.
-    delete state.automationDraft[d.botId];
+    // The operator has unsaved edits: keep the draft and the DOM exactly as
+    // they are — an SSE echo must never discard input. Only re-sync the
+    // dirty bar and GUI quick-action gating from the new effective config.
     refreshDirtyBar(d.botId);
+    syncGuiQuickActions(d.botId);
+    return;
   }
   patchAutomationFor(d.botId);
   syncGuiQuickActions(d.botId);
