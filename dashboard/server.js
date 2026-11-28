@@ -81,7 +81,20 @@ const {
   AUTOMATION_DEFAULTS,
   normalizeAutomation,
   automationPublic,
+  isProtectedAutomationRoute,
 } = require('./automation');
+const {
+  automationApiResponse,
+  makePayoutSender,
+  payoutPublic,
+} = require('./automation/api');
+const {
+  loadPayoutStore,
+  savePayoutStore,
+  flushQueuedClaims,
+} = require('./payout-store');
+const { PayoutBridge } = require('./payout-bridge');
+const { BotDiscordBridge } = require('./automation/discord-bridge');
 const {
   routePanelCommand,
   executeAutomationCommand,
@@ -116,6 +129,7 @@ const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const BOTS_FILE = path.join(DATA_DIR, 'bots.json');
+const PAYOUT_FILE = path.join(DATA_DIR, 'payout.json');
 const PORTFOLIO_DIR = process.env.PORTFOLIO_DIR || '/home/ubuntu/sandun-portfolio';
 const SITE_DIR = process.env.SITE_DIR || path.join(ROOT, '..', 'docs');
 const PORT = parseInt(process.env.PORT || '80', 10);
@@ -372,6 +386,37 @@ function isAutomationModuleRunning(module) {
 // Bot manager
 // ─────────────────────────────────────────────────────────────────────────────
 let manager = null;
+
+// ── payout / Discord runtime state ──
+// One payout store object lives for the whole process so Task 8's per-store
+// flush coalescing and the paid-transition accounting stay consistent.
+let payoutStore = null;
+const payoutAccountedClaims = new Set();
+const payoutSseClients = new Set();
+let payoutDiscordClient = null;
+const botDiscordClients = new Map();
+const botDiscordBridges = new Map();
+
+const payoutBridge = new PayoutBridge({
+  logger: {
+    error: (message) => log(message),
+    warn: (message) => log(message),
+  },
+  // A claim created/flushed from Discord persists immediately and settles any
+  // queued→paid transition before the UI frame is broadcast.
+  onChange: (store) => {
+    if (!payoutStore || store !== payoutStore) return;
+    settlePayoutAccounting();
+    savePayoutState();
+    broadcastPayoutState();
+  },
+});
+
+// The single payer resolver: `payoutBotId` only, never all bots.
+const sendPay = makePayoutSender({
+  getManager: () => manager,
+  getStore: () => payoutStore,
+});
 
 class ManagedBot {
   constructor(cfg, hooks) {
@@ -1360,6 +1405,7 @@ class ManagedBot {
       this.lastError = e.message || String(e);
       this.addLog('err', `Could not create bot: ${this.lastError}`);
       this.setStatus('error', 'Connection failed');
+      broadcastDisruption(this, 'crash', this.lastError);
       this._scheduleReconnect(10000);
       return;
     }
@@ -1423,6 +1469,20 @@ class ManagedBot {
       this._scheduleAutoAfk();
       this._startAliveWatch();
       this._syncAutomation();
+      // The designated payer has just come online: flush queued claims through
+      // the same single store/sendPay pair. Never blocks the spawn path.
+      if (payoutStore && payoutStore.payoutBotId === this.id) {
+        setImmediate(() => {
+          try {
+            const pending = flushPayoutClaims();
+            if (pending && typeof pending.catch === 'function') {
+              pending.catch((err) => this.addLog('warn', `Payout flush failed: ${err.message || err}`));
+            }
+          } catch (err) {
+            this.addLog('warn', `Payout flush failed: ${err.message || err}`);
+          }
+        });
+      }
       this._refresh(true);
       this._later(() => this._maybeEat(), 2600);
       this._scheduleSwitchFallback();
@@ -1453,6 +1513,7 @@ class ManagedBot {
     bot.on('death', () => {
       if (!live()) return;
       this.addLog('warn', 'Bot died — respawning.');
+      broadcastDisruption(this, 'death', 'Bot died');
     });
 
     bot.on('kicked', (reason) => {
@@ -1539,6 +1600,7 @@ class ManagedBot {
       this.setStatus('reconnecting', label);
       this.lastError = short || this.lastError;
       this.addLog('err', `Server rejected the login: ${short || 'no reason given'}`);
+      broadcastDisruption(this, 'kick', short || label);
       if (/guard|bot verification|failed.*verif/i.test(r)) {
         this._guardKicked = true;
       }
@@ -1557,6 +1619,7 @@ class ManagedBot {
         if (this.connectedAt) this._transientKickUntil = now() + 30000;
       } else {
         this.addLog('err', `Error: ${msg}`);
+        broadcastDisruption(this, 'crash', msg);
       }
     });
 
@@ -1574,6 +1637,7 @@ class ManagedBot {
       const route = this.proxy ? `${this.proxy.ip || this.proxy.host}:${this.proxy.port}` : '';
       const sessionSec = this.connectedAt ? Math.round((now() - this.connectedAt) / 1000) : 0;
       const endReason = clean(String(reason || this._lastKick || ''), 240);
+      broadcastDisruption(this, 'disconnect', endReason || 'Disconnected');
       // Every completed session is uptime evidence for its route — including
       // deliberate restarts. Handshakes that never reached spawn have no
       // sessionSec and must not earn credit.
@@ -2783,6 +2847,288 @@ function saveConfigs() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Payout store, accounting, Discord lifecycle and SSE
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Load once at boot. Real I/O errors are logged and leave the store unavailable
+// rather than silently replacing an unreadable payout.json with defaults.
+function loadPayoutState() {
+  try {
+    payoutStore = loadPayoutStore(PAYOUT_FILE);
+    payoutAccountedClaims.clear();
+    for (const claim of payoutStore.claims || []) {
+      if (claim && claim.status === 'paid') payoutAccountedClaims.add(claim.id);
+    }
+    return true;
+  } catch (err) {
+    payoutStore = null;
+    log('payout store load failed:', err && err.message ? err.message : err);
+    return false;
+  }
+}
+
+function savePayoutState() {
+  if (!payoutStore) return null;
+  try {
+    // Persist a normalized copy but keep the in-memory store (including the
+    // claims array and each claim object) intact. Task 9's bridge checks the
+    // claim object returned by createClaim() after flushing, so replacing the
+    // array here would make a paid claim look queued to Discord.
+    savePayoutStore(PAYOUT_FILE, payoutStore);
+    return payoutStore;
+  } catch (err) {
+    log('payout save failed:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+// Credit only claims that have just become `paid`. Paid claims present at boot
+// are seeded into `payoutAccountedClaims`, and an immediate admin pay has no
+// claim at all, so neither path can double-count.
+function settlePayoutAccounting() {
+  if (!payoutStore || !Array.isArray(payoutStore.claims)) return 0;
+  let credited = 0;
+  for (const claim of payoutStore.claims) {
+    if (!claim || claim.status !== 'paid') continue;
+    const id = claim.id || `${claim.mcName || claim.mcUsername}:${claim.paidAt}:${claim.amount}`;
+    if (payoutAccountedClaims.has(id)) continue;
+    payoutAccountedClaims.add(id);
+    const amount = Number(claim.amount);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    payoutStore.balance = Math.max(0, (Number(payoutStore.balance) || 0) - amount);
+    payoutStore.totalPaid = (Number(payoutStore.totalPaid) || 0) + amount;
+    credited += 1;
+  }
+  return credited;
+}
+
+// Flush queued claims through the same sendPay used by the direct admin action
+// and the Discord bridge, then settle accounting once per flush.
+function flushPayoutClaims() {
+  if (!payoutStore || !Array.isArray(payoutStore.claims)) {
+    return { sent: 0, failed: 0, error: 'invalid-store' };
+  }
+  let summary;
+  try {
+    summary = flushQueuedClaims(payoutStore, sendPay);
+  } catch (err) {
+    log('payout flush failed:', err && err.message ? err.message : err);
+    return { sent: 0, failed: 0, error: 'flush-failed' };
+  }
+
+  const finish = (value) => {
+    const credited = settlePayoutAccounting();
+    if (credited || (value && (value.sent || value.failed))) {
+      savePayoutState();
+      broadcastPayoutState();
+    }
+    return value;
+  };
+
+  if (summary && typeof summary.then === 'function') {
+    return summary.then(finish, (err) => {
+      log('payout flush failed:', err && err.message ? err.message : err);
+      return finish({ sent: 0, failed: 0, error: 'flush-failed' });
+    });
+  }
+  return finish(summary);
+}
+
+function payoutPublicNow() {
+  return payoutPublic(payoutStore, automationApiContext());
+}
+
+// General dashboard SSE plus the dedicated `/api/payout/events` stream. Both
+// receive the same masked frame; raw tokens never enter a payload.
+function broadcastPayoutState(payload) {
+  let data = payload;
+  if (!data || typeof data !== 'object') {
+    if (!payoutStore) return;
+    data = { payout: payoutPublicNow() };
+  }
+  broadcast('payout', data);
+  if (!payoutSseClients.size) return;
+  let frame;
+  try { frame = `event: payout\ndata: ${JSON.stringify(data)}\n\n`; } catch (_) { return; }
+  for (const res of payoutSseClients) {
+    try { res.write(frame); } catch (_) { payoutSseClients.delete(res); }
+  }
+}
+
+function automationApiContext() {
+  return {
+    manager,
+    payoutStore,
+    payoutBridge,
+    sendPay,
+    save: saveConfigs,
+    aliases: aliasManager,
+    profiles: profileManager,
+    savePayout: () => savePayoutState(),
+    restartDiscord: restartDiscordFor,
+    flushPayout: flushPayoutClaims,
+    // Route payout frames through the dedicated stream as well as the main one.
+    broadcast: (type, payload) => {
+      if (type === 'payout') broadcastPayoutState(payload);
+      else broadcast(type, payload);
+    },
+  };
+}
+
+function loadDiscordModule() {
+  try {
+    return require('discord.js');
+  } catch (err) {
+    log('Discord bridge unavailable:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+function stopPayoutDiscord() {
+  try { payoutBridge.stop(); } catch (_) { /* listener removal is best effort */ }
+  if (payoutDiscordClient) {
+    try { payoutDiscordClient.destroy(); } catch (_) { /* already gone */ }
+    payoutDiscordClient = null;
+  }
+}
+
+// The payout bridge uses only the global `store.discord` token. perBotDiscord
+// is exclusively for the per-bot chat bridges and is never a fallback here.
+async function restartPayoutDiscord() {
+  stopPayoutDiscord();
+  if (!payoutStore || !payoutStore.discord) return false;
+  const cfg = payoutStore.discord;
+  const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
+  if (cfg.enabled !== true || !token) return false;
+
+  const discord = loadDiscordModule();
+  if (!discord) return false;
+  let client;
+  try {
+    client = new discord.Client({ intents: [discord.GatewayIntentBits.Guilds] });
+  } catch (err) {
+    log('Payout Discord client failed:', err && err.message ? err.message : err);
+    return false;
+  }
+
+  payoutDiscordClient = client;
+  client.on('error', (err) => log(`Payout Discord error: ${err && err.message ? err.message : err}`));
+  try {
+    payoutBridge.start(client, payoutStore, sendPay);
+  } catch (err) {
+    log('Payout bridge start failed:', err && err.message ? err.message : err);
+    stopPayoutDiscord();
+    return false;
+  }
+  try {
+    await client.login(token);
+  } catch (err) {
+    log('Payout Discord login failed:', err && err.message ? err.message : err);
+    stopPayoutDiscord();
+    return false;
+  }
+  return true;
+}
+
+function stopBotDiscord(botId) {
+  const bridge = botDiscordBridges.get(botId);
+  if (bridge) {
+    try { bridge.stop(); } catch (_) { /* listener removal is best effort */ }
+  }
+  const client = botDiscordClients.get(botId);
+  if (client) {
+    try { client.destroy(); } catch (_) { /* already gone */ }
+  }
+  botDiscordBridges.delete(botId);
+  botDiscordClients.delete(botId);
+}
+
+// One lazily-created discord.js client per bot, gated on this bot's own token
+// and `enabled === true`. No token is ever invented or reused from elsewhere.
+async function restartBotDiscord(botId) {
+  stopBotDiscord(botId);
+  if (!payoutStore || !payoutStore.perBotDiscord) return false;
+  const cfg = payoutStore.perBotDiscord[botId];
+  if (!cfg || cfg.enabled !== true) return false;
+  const token = typeof cfg.token === 'string' ? cfg.token.trim() : '';
+  if (!token) return false;
+  const bot = manager && manager.bots ? manager.bots.get(botId) : null;
+  if (!bot) return false;
+
+  const discord = loadDiscordModule();
+  if (!discord) return false;
+  let client;
+  try {
+    client = new discord.Client({
+      intents: [
+        discord.GatewayIntentBits.Guilds,
+        discord.GatewayIntentBits.GuildMessages,
+        discord.GatewayIntentBits.MessageContent,
+      ],
+    });
+  } catch (err) {
+    log(`Bot Discord client failed (${botId}):`, err && err.message ? err.message : err);
+    return false;
+  }
+
+  const bridge = new BotDiscordBridge({
+    logger: {
+      error: (message) => log(message),
+      warn: (message) => log(message),
+    },
+  });
+  botDiscordClients.set(botId, client);
+  botDiscordBridges.set(botId, bridge);
+  client.on('error', (err) => log(`Bot Discord error (${botId}): ${err && err.message ? err.message : err}`));
+
+  const startBridge = () => {
+    bridge.start(client, bot, Object.assign({}, cfg, {
+      profiles: profileManager,
+      aliases: aliasManager,
+      save: saveConfigs,
+    })).catch((err) => log(`Bot Discord bridge start failed (${botId}): ${err && err.message ? err.message : err}`));
+  };
+  if (typeof client.isReady === 'function' && client.isReady()) startBridge();
+  else client.once('ready', startBridge);
+
+  try {
+    await client.login(token);
+  } catch (err) {
+    log(`Bot Discord login failed (${botId}):`, err && err.message ? err.message : err);
+    stopBotDiscord(botId);
+    return false;
+  }
+  return true;
+}
+
+function restartDiscordFor(kind) {
+  if (kind === null || kind === undefined) {
+    return restartPayoutDiscord().catch((err) => {
+      log('Payout Discord restart failed:', err && err.message ? err.message : err);
+      return false;
+    });
+  }
+  return restartBotDiscord(String(kind)).catch((err) => {
+    log('Bot Discord restart failed:', err && err.message ? err.message : err);
+    return false;
+  });
+}
+
+function broadcastDisruption(bot, type, message) {
+  if (!bot) return;
+  try {
+    broadcast('disruption', {
+      id: bot.id,
+      botId: bot.id,
+      name: bot.name,
+      type,
+      message: String(message == null ? '' : message).slice(0, 300),
+      at: now(),
+    });
+  } catch (_) { /* SSE is best effort */ }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Inventory helpers
 // ─────────────────────────────────────────────────────────────────────────────
 function itemJson(it) {
@@ -3418,6 +3764,41 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  // ── automation / scripts / aliases / payout / Discord (authenticated) ──
+  // `isAuthed()` above already covers every route in this family.
+  if (isProtectedAutomationRoute(url.pathname)) {
+    if (parts[1] === 'payout' && parts[2] === 'events' && method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      res.write('retry: 2000\n\n');
+      payoutSseClients.add(res);
+      // Comment heartbeat only; this stream emits no event type except `payout`.
+      const ping = setInterval(() => {
+        try { res.write(': ping\n\n'); } catch (_) {}
+      }, 10000);
+      const cleanup = () => { clearInterval(ping); payoutSseClients.delete(res); };
+      res.on('error', cleanup);
+      req.on('close', cleanup);
+      return;
+    }
+
+    let body = {};
+    if (method === 'POST' || method === 'PUT') {
+      try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+    }
+    if (parts[1] === 'bots' && parts[2] && parts[3]) {
+      const bot = findBot(parts[2]);
+      if (!bot) return json(res, 404, { error: 'Bot not found.' });
+    }
+    const result = automationApiResponse(url.pathname, method, body, automationApiContext());
+    return json(res, result.code, result.payload);
+  }
+
   if (parts[1] === 'bots' && parts.length === 2 && method === 'POST') {
     let body;
     try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
@@ -3645,6 +4026,7 @@ async function handleApi(req, res, url) {
       bot.desiredOn = false;
       bot.stop('Removed from dashboard');
       proxyPool.release(bot.id);
+      stopBotDiscord(bot.id);
       manager.bots.delete(bot.id);
       manager.groups.forEach((g) => { g.botIds = g.botIds.filter((id) => id !== bot.id); });
       saveConfigs();
@@ -3793,6 +4175,11 @@ function createServer() {
 // ─────────────────────────────────────────────────────────────────────────────
 function boot() {
   ensureDir(DATA_DIR);
+  // AliasManager already reads aliases.json in its constructor; reload once the
+  // data directory exists so a fresh boot sees the file deterministically.
+  try { aliasManager.reload(); } catch (err) { log('alias reload failed:', err && err.message ? err.message : err); }
+  // One payout store object for the whole process (Task 8 flush identity).
+  loadPayoutState();
   manager = {
     bots: new Map(),
     groups: new Map(),
@@ -3855,11 +4242,27 @@ function boot() {
     }
   });
 
+  // Optional Discord features start after the store and bot list exist. Both
+  // are default-off and fail closed without a token/enabled config.
+  restartPayoutDiscord().catch((err) => log('Payout Discord start failed:', err && err.message ? err.message : err));
+  if (payoutStore && payoutStore.perBotDiscord) {
+    for (const botId of Object.keys(payoutStore.perBotDiscord)) {
+      restartBotDiscord(botId).catch((err) => log(`Bot Discord start failed (${botId}):`, err && err.message ? err.message : err));
+    }
+  }
+
   const shutdown = (signal) => {
     log(`${signal} — shutting down…`);
     stopTpaQueue('shutdown');
     try { server.close(); } catch (_) {}
     Array.from(manager.bots.values()).forEach((b) => { try { b.stop('Dashboard shutting down'); } catch (_) {} });
+    // Discord clients are dashboard-owned; stop listeners, then destroy the
+    // clients before the fixed 3s exit. The standalone bridge is a different
+    // process and is deliberately untouched.
+    stopPayoutDiscord();
+    for (const botId of Array.from(botDiscordBridges.keys())) stopBotDiscord(botId);
+    for (const res of payoutSseClients) { try { res.end(); } catch (_) {} }
+    payoutSseClients.clear();
     setTimeout(() => process.exit(0), 3000);
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
