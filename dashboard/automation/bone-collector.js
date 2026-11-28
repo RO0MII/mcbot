@@ -14,8 +14,10 @@
  * spawner/chest windows and releases it after closing or on an open timeout.
  *
  * Movement stays explicit: no `setMovements({ canDig: true })` call and no
- * pathfinder setup here. Task 7 can inject a `walkTo(coords)` hook; otherwise a
- * conservative manual walk is used, and `stop()` always clears the controls.
+ * pathfinder setup here. Task 7 injects a `walkTo(coords)` hook and owns
+ * AFK/mining suspension. A conservative manual walk exists only when the
+ * caller opts in with `{ allowManualWalk: true }`; otherwise the step fails
+ * loudly and no movement control is touched.
  */
 
 const { Vec3 } = require('vec3');
@@ -26,6 +28,7 @@ const OPEN_TIMEOUT_MS = 5000;
 const WALK_TIMEOUT_MS = 20000;
 const WALK_TOLERANCE = 3.5;
 const DEFAULT_TICK_MS = 1000;
+const COLLECT_SETTLE_MS = 800;
 const SELL_SLOT = 53;
 const MAX_FAIL_STREAK = 3;
 
@@ -48,6 +51,9 @@ function nextBoneStep(state) {
   if (s.sold === true) return 'walk-chest';
   if (s.atSpawner !== true) return 'walk-spawner';
   if (s.guiOpen !== true) return 'activate';
+  // The collect click may populate the container, so a freshly opened spawner
+  // GUI must be looted even before a bone is visible.
+  if (s.collectPending === true) return 'click-loot';
   if (s.bonesInSlot === true) return 'click-loot';
   return 'sell';
 }
@@ -122,6 +128,13 @@ class BoneCollector {
       : DEFAULT_TICK_MS;
     this._log = typeof opts.log === 'function' ? opts.log : null;
     this._walkToHook = typeof opts.walkTo === 'function' ? opts.walkTo : null;
+    this._allowManualWalk = opts.allowManualWalk === true;
+    this._walkTimeoutMs = Number.isFinite(Number(opts.walkTimeoutMs)) && Number(opts.walkTimeoutMs) > 0
+      ? Number(opts.walkTimeoutMs)
+      : WALK_TIMEOUT_MS;
+    this._collectSettleMs = Number.isFinite(Number(opts.collectSettleMs)) && Number(opts.collectSettleMs) >= 0
+      ? Number(opts.collectSettleMs)
+      : COLLECT_SETTLE_MS;
     const sellSlot = Number(opts.sellSlot);
     this._sellSlot = Number.isInteger(sellSlot) && sellSlot >= 0 && sellSlot <= 53
       ? sellSlot
@@ -134,6 +147,7 @@ class BoneCollector {
     this._profiles = null;
     this._window = null;
     this._openAt = 0;
+    this._collectPending = false;
     this._looted = false;
     this._sold = false;
     this._deposited = false;
@@ -191,6 +205,7 @@ class BoneCollector {
     if (!this._isGuiOwner()) return false;
     this._window = window;
     this._openAt = 0;
+    this._collectPending = !this._sold && !this._deposited;
     this._looted = false;
     return true;
   }
@@ -232,6 +247,7 @@ class BoneCollector {
     if (!this._window && this._isGuiOwner() && raw.currentWindow) {
       this._window = raw.currentWindow;
       this._openAt = 0;
+      this._collectPending = !this._sold && !this._deposited;
     }
 
     // A claimed spawner/chest interaction is still waiting for its window.
@@ -298,6 +314,7 @@ class BoneCollector {
       // bot standing near the chest at the start of a cycle would try to deposit.
       atChest: chestStage && distance(pos, this._cfg.boneChest) <= WALK_TOLERANCE,
       guiOpen: Boolean(window),
+      collectPending: Boolean(window) && this._collectPending,
       bonesInSlot,
       sold: this._sold,
       deposited: this._deposited,
@@ -333,6 +350,7 @@ class BoneCollector {
     if (raw.currentWindow && this._isGuiOwner()) {
       this._window = raw.currentWindow;
       this._openAt = 0;
+      this._collectPending = true;
     }
     return 'activate';
   }
@@ -342,9 +360,26 @@ class BoneCollector {
     if (!window) return 'wait';
     if (!this._isGuiOwner()) return 'wait';
 
-    const bones = this._containerBones(window);
+    // The collect slot populates the container, so click it first, let the
+    // server apply the transaction, then rescan the live window. Snapshotting
+    // bones before this click misses the freshly spawned ones.
+    if (!(await this._click(this._cfg.boneSlot, 0, 0))) {
+      this._fail('bone collector: collect click failed');
+      return 'click-loot';
+    }
+
+    await sleep(this._collectSettleMs);
+
+    if (!this._running) return 'wait';
+    if (!this._window || !this._isWindowCurrent(this._window) || !this._isGuiOwner()) {
+      this._collectPending = false;
+      return 'wait';
+    }
+
+    const bones = this._containerBones(this._window);
+    this._collectPending = false;
+
     let failures = 0;
-    if (!(await this._click(this._cfg.boneSlot, 0, 0))) failures += 1;
     for (const entry of bones) {
       if (!(await this._click(entry.index, 0, 1))) failures += 1;
     }
@@ -400,6 +435,7 @@ class BoneCollector {
       if (raw.currentWindow && this._isGuiOwner()) {
         this._window = raw.currentWindow;
         this._openAt = 0;
+        this._collectPending = false;
       }
       if (!this._window) return 'deposit';
     }
@@ -433,6 +469,7 @@ class BoneCollector {
   _resetCycle() {
     this._window = null;
     this._openAt = 0;
+    this._collectPending = false;
     this._looted = false;
     this._sold = false;
     this._deposited = false;
@@ -562,14 +599,14 @@ class BoneCollector {
 
   async _walk(coords) {
     if (!coords) return false;
-    if (this._walkToHook) {
-      try {
-        await this._walkToHook(coords);
-        return true;
-      } catch (_) {
-        this._fail('bone collector: walk hook failed');
-        return false;
-      }
+    if (this._walkToHook) return this._walkViaHook(coords);
+
+    // Movement ownership belongs to Task 7. The raw control-state walk is only
+    // allowed when the caller explicitly opts in; otherwise fail loudly and
+    // leave the controls alone.
+    if (!this._allowManualWalk) {
+      this._fail('bone collector: no walkTo hook; manual walking is opt-in (allowManualWalk)');
+      return false;
     }
 
     const raw = this._rawBot();
@@ -581,7 +618,7 @@ class BoneCollector {
     const target = new Vec3(coords.x, coords.y, coords.z);
     const startedAt = Date.now();
     try {
-      while (this._running && Date.now() - startedAt < WALK_TIMEOUT_MS) {
+      while (this._running && Date.now() - startedAt < this._walkTimeoutMs) {
         const pos = raw.entity.position;
         if (distance(pos, coords) <= WALK_TOLERANCE) {
           this._stopMovement(raw);
@@ -619,6 +656,27 @@ class BoneCollector {
     if (!this._running) return false;
     this._fail('bone collector: walk timeout');
     return false;
+  }
+
+  async _walkViaHook(coords) {
+    let timer = null;
+    const attempt = Promise.resolve().then(() => this._walkToHook(coords));
+    // Avoid an unhandled rejection if the timeout wins and the hook rejects
+    // later.
+    attempt.catch(() => {});
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('walkTo timeout')), this._walkTimeoutMs);
+    });
+
+    try {
+      await Promise.race([attempt, timeout]);
+      return true;
+    } catch (_) {
+      if (this._running) this._fail('bone collector: walkTo hook failed or timed out');
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   _stopMovement(rawOverride) {
@@ -668,6 +726,7 @@ class BoneCollector {
     }
     if (!this._closeWindow(window)) return false;
     this._window = null;
+    this._collectPending = false;
     this._looted = false;
     this._releaseGui();
     return true;
@@ -690,6 +749,7 @@ module.exports = {
   OPEN_TIMEOUT_MS,
   WALK_TIMEOUT_MS,
   WALK_TOLERANCE,
+  COLLECT_SETTLE_MS,
   SELL_SLOT,
   MAX_FAIL_STREAK,
   isBoneItem,
