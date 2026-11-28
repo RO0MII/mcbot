@@ -86,7 +86,7 @@ const {
   routePanelCommand,
   executeAutomationCommand,
 } = require('./automation/command-router');
-const { syncMovementOwner, syncTpaOwner } = require('./automation/owner-sync');
+const { syncMovementOwner, syncTpaOwner, resolveKillerOwner } = require('./automation/owner-sync');
 const { BoneCollector } = require('./automation/bone-collector');
 const { InventoryCleaner } = require('./automation/inventory-cleaner');
 const { MineAndSell } = require('./automation/mine-and-sell');
@@ -358,6 +358,16 @@ const TPA_SEND_RE = /^\/(?:tpa|tpahere|tpaccept|tpaaccept)\b/i;
 // incoming one that should trigger the Confirm click.
 const TPA_SELF_RE = /\byou\s+(?:have\s+|just\s+)?request(?:ed|ing)?\b|\brequest\s+sent\b/i;
 
+// Automation modules expose either a public `running` getter (TpKiller,
+// GuiManager) or the canonical private `_running` field (BoneCollector,
+// InventoryCleaner). A stale `_guiOwner` must not be trusted on its own.
+function isAutomationModuleRunning(module) {
+  if (!module || typeof module !== 'object') return false;
+  if (typeof module.running === 'boolean') return module.running;
+  if (typeof module._running === 'boolean') return module._running;
+  return false;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Bot manager
 // ─────────────────────────────────────────────────────────────────────────────
@@ -495,11 +505,10 @@ class ManagedBot {
     this._lastPanelCommand = '';
 
     // A stored killer config must block the trusted watcher before the first
-    // chat line is processed, even if the spawn sync has not run yet. The
-    // trusted player is never a valid killer target.
-    const killerWanted = this._automation.tpKiller
-      && String(this._automation.tpKillTarget || '').toLowerCase() !== TPA_PLAYER.toLowerCase();
-    this._tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killerWanted });
+    // chat line is processed, even if the spawn sync has not run yet. A bare
+    // `tpKiller: true` with no usable mode/target stays on the trusted path.
+    const killer = resolveKillerOwner(this._automation);
+    this._tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killer.enabled });
     syncTpaOwner(this, this._tpaOwner === 'killer' ? 'killer' : 'trusted');
 
     this.addLog('info', `Bot created for ${this.host}:${this.port}`);
@@ -959,19 +968,23 @@ class ManagedBot {
     const modules = this._ensureAutomationModules();
     const cfg = this._automation;
 
-    // A killer config is refused when its target is the trusted TPA player:
-    // that would put two clickers on the same request.
-    const killerTarget = String(cfg.tpKillTarget || '');
-    const killerWanted = Boolean(cfg.tpKiller) && killerTarget.toLowerCase() !== TPA_PLAYER.toLowerCase();
-    if (cfg.tpKiller && !killerWanted) {
+    // Only a fully configured killer (main/send + target, not RO0MII) may take
+    // TPA ownership. A bare `tpKiller: true` must leave the trusted watcher
+    // exactly as it was for non-killer bots.
+    const killer = resolveKillerOwner(cfg);
+    const killerWanted = killer.enabled;
+    const killerTarget = String(cfg.tpKillTarget || '').trim();
+    if (cfg.tpKiller && killer.reason === 'trusted-target') {
       this.addLog('warn', `TP Kill: refusing target ${TPA_PLAYER} — that is the trusted TPA player.`);
+    } else if (cfg.tpKiller && !killerWanted) {
+      this.addLog('warn', 'TP Kill: enabled but idle — mode must be main or send with a target.');
     }
     const tpaOwner = resolveTpaOwner({ trustedEnabled: true, killerEnabled: killerWanted });
     syncTpaOwner(this, tpaOwner);
 
     try {
       if (killerWanted) {
-        const desiredMode = cfg.tpKillMode === 'main' || cfg.tpKillMode === 'send' ? cfg.tpKillMode : null;
+        const desiredMode = cfg.tpKillMode;
         if (modules.tpKiller.running
             && (modules.tpKiller.mode !== desiredMode || modules.tpKiller.targetPlayer !== killerTarget)) {
           modules.tpKiller.stop();
@@ -2293,21 +2306,60 @@ class ManagedBot {
 
     // Automation modules own one GUI at a time. Forward the exact window only
     // to the module named by `_guiOwner`; GuiManager never owns a window and
-    // must not receive this event. An owned GUI stops the AFK clicker below so
-    // two automation paths cannot click the same window.
+    // must not receive this event. A running module suppresses the AFK clicker
+    // only when it actually handles the window (or is awaiting an async result).
+    if (this._routeAutomationWindow(window, title)) return;
+    this._handleAfkWindowOpen(window, title);
+  }
+
+  // Returns true when an automation owner handled the window or an async
+  // handler is still deciding. A stopped module, a missing handler or a sync
+  // `false` falls through to the AFK clicker. Rejections are always logged.
+  _routeAutomationWindow(window, title) {
     const automationOwner = this._guiOwner;
-    if (automationOwner === 'boneCollector'
-        || automationOwner === 'inventoryCleaner'
-        || automationOwner === 'tpKiller') {
-      const module = this._automationModules && this._automationModules[automationOwner];
-      if (module && typeof module.onWindowOpen === 'function') {
-        try { module.onWindowOpen(window); } catch (e) {
-          this.addLog('warn', `Automation GUI handler failed: ${e.message || e}`);
-        }
-      }
-      return;
+    if (automationOwner !== 'boneCollector'
+        && automationOwner !== 'inventoryCleaner'
+        && automationOwner !== 'tpKiller') {
+      return false;
     }
 
+    const module = this._automationModules && this._automationModules[automationOwner];
+    if (!isAutomationModuleRunning(module) || typeof module.onWindowOpen !== 'function') {
+      // Stale ownership from a crashed/stopped module would otherwise disable
+      // every fallback until teardown.
+      if (this._guiOwner === automationOwner) this._guiOwner = null;
+      this.addLog('warn', `Automation GUI owner ${automationOwner} is not running — falling back.`);
+      return false;
+    }
+
+    let result;
+    try {
+      result = module.onWindowOpen(window);
+    } catch (e) {
+      this.addLog('warn', `Automation GUI handler failed: ${e.message || e}`);
+      return false;
+    }
+
+    if (result && typeof result.then === 'function') {
+      // TpKiller.onWindowOpen is async. Do not let a rejection escape, and run
+      // the normal fallback only when it reports that it did not handle this
+      // window. The owner is kept: a running killer may still be armed for the
+      // next TPA window.
+      Promise.resolve(result)
+        .then((didHandle) => {
+          if (didHandle === true) return;
+          this._handleAfkWindowOpen(window, title);
+        })
+        .catch((e) => {
+          this.addLog('warn', `Automation GUI handler failed: ${e && e.message ? e.message : e}`);
+        });
+      return true;
+    }
+
+    return result === true;
+  }
+
+  _handleAfkWindowOpen(window, title) {
     if (now() > this._afkClickUntil) return;
     this._afkClickUntil = 0;
     this.addLog('info', `AFK GUI opened${title ? `: ${title.slice(0, 60)}` : ''} — clicking slot 1 in 0.4s.`);

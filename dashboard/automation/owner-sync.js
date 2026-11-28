@@ -24,6 +24,9 @@
 
 const { loadDiggingPlugin } = require('./mine-and-sell');
 
+const KILLER_MODES = new Set(['main', 'send']);
+const TRUSTED_TPA_PLAYER = 'RO0MII';
+
 function clearTimer(timer, clear) {
   if (!timer) return null;
   try {
@@ -32,6 +35,25 @@ function clearTimer(timer, clear) {
     // A fake/expired timer in a test or during teardown is harmless.
   }
   return null;
+}
+
+// True only when the killer has everything it needs to actually accept a
+// request: the module switch on, an executable mode (main/send), and a
+// non-empty target that is not the trusted TPA player. A bare
+// `{ tpKiller: true }` must not suppress the trusted watcher.
+function resolveKillerOwner(cfg) {
+  const source = cfg && typeof cfg === 'object' ? cfg : {};
+  if (!source.tpKiller) return { enabled: false, reason: 'disabled' };
+
+  const mode = typeof source.tpKillMode === 'string' ? source.tpKillMode.trim().toLowerCase() : '';
+  if (!KILLER_MODES.has(mode)) return { enabled: false, reason: 'missing-mode' };
+
+  const target = typeof source.tpKillTarget === 'string' ? source.tpKillTarget.trim() : '';
+  if (!target) return { enabled: false, reason: 'missing-target' };
+  if (target.toLowerCase() === TRUSTED_TPA_PLAYER.toLowerCase()) {
+    return { enabled: false, reason: 'trusted-target' };
+  }
+  return { enabled: true, reason: 'enabled' };
 }
 
 function syncMovementOwner(bot, owner) {
@@ -98,6 +120,7 @@ function syncTpaOwner(bot, owner) {
 }
 
 module.exports = {
+  resolveKillerOwner,
   syncMovementOwner,
   syncTpaOwner,
   loadDiggingPlugin,

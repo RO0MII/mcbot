@@ -3,10 +3,56 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  resolveKillerOwner,
   syncMovementOwner,
   syncTpaOwner,
   loadDiggingPlugin,
 } = require('../automation/owner-sync');
+
+test('resolveKillerOwner requires a real mode and target', () => {
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: true, tpKillMode: 'main', tpKillTarget: 'Bob' }),
+    { enabled: true, reason: 'enabled' },
+  );
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: true, tpKillMode: 'send', tpKillTarget: '  Bob  ' }),
+    { enabled: true, reason: 'enabled' },
+  );
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: true, tpKillMode: 'off', tpKillTarget: 'Bob' }),
+    { enabled: false, reason: 'missing-mode' },
+  );
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: true, tpKillMode: 'status', tpKillTarget: 'Bob' }),
+    { enabled: false, reason: 'missing-mode' },
+  );
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: true, tpKillMode: 'main', tpKillTarget: '' }),
+    { enabled: false, reason: 'missing-target' },
+  );
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: true, tpKillMode: 'main', tpKillTarget: '   ' }),
+    { enabled: false, reason: 'missing-target' },
+  );
+  assert.deepEqual(
+    resolveKillerOwner({ tpKiller: false, tpKillMode: 'main', tpKillTarget: 'Bob' }),
+    { enabled: false, reason: 'disabled' },
+  );
+  assert.deepEqual(resolveKillerOwner(null), { enabled: false, reason: 'disabled' });
+});
+
+test('resolveKillerOwner never enables the trusted TPA player as a target', () => {
+  for (const target of ['RO0MII', 'ro0mii', '  Ro0Mii ']) {
+    assert.deepEqual(
+      resolveKillerOwner({ tpKiller: true, tpKillMode: 'main', tpKillTarget: target }),
+      { enabled: false, reason: 'trusted-target' },
+    );
+    assert.deepEqual(
+      resolveKillerOwner({ tpKiller: true, tpKillMode: 'send', tpKillTarget: target }),
+      { enabled: false, reason: 'trusted-target' },
+    );
+  }
+});
 
 test('syncMovementOwner suspends AFK and restores it after mining', () => {
   const bot = { _afkWalkActive: true, _afkWalkPaused: false, _miningMovement: false, _atLearnedArena: () => true, _stayAtLearnedArena() { this.restored = true; } };
