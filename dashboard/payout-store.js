@@ -135,6 +135,10 @@ function claimKey(value) {
 
 let claimSeq = 0;
 
+// One async flush per store. A concurrent call joins the pending Promise
+// instead of reserving/starting more claims.
+const inflightFlushes = new WeakMap();
+
 function nextClaimId() {
   claimSeq += 1;
   return `c_${Date.now().toString(36)}_${claimSeq.toString(36)}`;
@@ -354,15 +358,22 @@ function markPaid(claim) {
  *
  * A claim is marked `paying` before the callback runs so a second flush cannot
  * pick it up. Success marks it `paid`; a false result or throw restores it to
- * `queued` for the next attempt. Paid claims are never resent. `sendPay` may
- * return a boolean or a thenable boolean; a Promise is returned only when at
- * least one callback was asynchronous.
+ * `queued` for the next attempt, unless an admin force-reverted it meanwhile
+ * (a reverted claim stays reverted). Paid claims are never resent. `sendPay`
+ * may return a boolean or a thenable boolean; a Promise is returned only when
+ * at least one callback was asynchronous.
+ *
+ * While an async flush is pending, a second call for the same `store` joins
+ * that Promise instead of starting another one. Synchronous flushes still
+ * return the plain `{ sent, failed }` summary immediately.
  *
  * The caller decides when the designated payer (`store.payoutBotId`) is
  * online; without one, nothing is sent.
  */
 function flushQueuedClaims(store, sendPay) {
   if (!store || !Array.isArray(store.claims)) return { sent: 0, failed: 0, error: 'invalid-store' };
+  const pendingFlush = inflightFlushes.get(store);
+  if (pendingFlush) return pendingFlush;
   if (!store.payoutBotId) return { sent: 0, failed: 0, error: 'no-payer' };
   if (typeof sendPay !== 'function') throw new TypeError('sendPay must be a function');
 
@@ -376,9 +387,14 @@ function flushQueuedClaims(store, sendPay) {
       markPaid(claim);
       sent += 1;
     } else {
-      claim.status = 'queued';
       claim.lastError = err ? errorMessage(err) : 'send-failed';
-      failed += 1;
+      // An admin force-revert may have cancelled this claim while the async
+      // send was in flight. Only a still-paying claim may be requeued (and
+      // counted as failed); a reverted claim must stay cancelled.
+      if (claim.status === 'paying') {
+        claim.status = 'queued';
+        failed += 1;
+      }
     }
     summary.sent = sent;
     summary.failed = failed;
@@ -416,7 +432,18 @@ function flushQueuedClaims(store, sendPay) {
 
   const pending = step();
   if (pending && typeof pending.then === 'function') {
-    return pending.then(() => ({ sent: summary.sent, failed: summary.failed }));
+    const guarded = pending.then(
+      () => {
+        inflightFlushes.delete(store);
+        return { sent: summary.sent, failed: summary.failed };
+      },
+      (err) => {
+        inflightFlushes.delete(store);
+        throw err;
+      },
+    );
+    inflightFlushes.set(store, guarded);
+    return guarded;
   }
   return summary;
 }

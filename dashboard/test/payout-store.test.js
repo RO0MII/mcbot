@@ -435,3 +435,73 @@ test('flushQueuedClaims restores queued when a thenable rejects', async () => {
   assert.match(store.claims[0].lastError, /discord down/);
   assert.deepEqual(summary, { sent: 0, failed: 1 });
 });
+
+// ── Fix round 2 ─────────────────────────────────────────────────────────────
+
+test('a forced revert survives a failing in-flight send', async () => {
+  const store = {
+    payoutBotId: 'b_1',
+    claims: [{ id: 'c1', mcName: 'Alice', amount: 10, status: 'queued' }],
+  };
+  let rejectSend;
+  const send = new Promise((resolve, reject) => { rejectSend = reject; });
+
+  const run = flushQueuedClaims(store, () => send);
+  assert.equal(store.claims[0].status, 'paying');
+
+  const cancelled = revertClaim(store, 'c1', 'admin cancel', { force: true });
+  assert.equal(cancelled.ok, true);
+  assert.equal(store.claims[0].status, 'reverted');
+
+  rejectSend(new Error('send failed'));
+  const summary = await run;
+
+  assert.equal(store.claims[0].status, 'reverted');
+  assert.equal(store.claims.some((claim) => claim.status === 'queued'), false);
+  assert.match(store.claims[0].lastError, /send failed/);
+  assert.deepEqual(summary, { sent: 0, failed: 0 });
+});
+
+test('overlapping flushes coalesce and send each claim once', async () => {
+  const store = {
+    payoutBotId: 'b_1',
+    claims: [
+      { id: 'c1', mcName: 'Alice', amount: 10, status: 'queued' },
+      { id: 'c2', mcName: 'Bob', amount: 10, status: 'queued' },
+    ],
+  };
+  const starts = [];
+  const releases = [];
+  const run = flushQueuedClaims(store, (name) => {
+    starts.push(name);
+    return new Promise((resolve) => { releases.push(() => resolve(true)); });
+  });
+
+  const second = flushQueuedClaims(store, (name) => {
+    starts.push(`second:${name}`);
+    return true;
+  });
+
+  assert.equal(second, run, 'second call joins the in-flight flush');
+  assert.deepEqual(starts, ['Alice'], 'only one claim is reserved at a time');
+
+  releases[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(starts, ['Alice', 'Bob'], 'the coalesced call did not start a send');
+
+  releases[1]();
+  const summary = await run;
+  assert.deepEqual(starts, ['Alice', 'Bob']);
+  assert.deepEqual(summary, { sent: 2, failed: 0 });
+  assert.equal(store.claims[0].status, 'paid');
+  assert.equal(store.claims[1].status, 'paid');
+
+  // The guard is cleared after settlement: a later flush runs normally.
+  store.claims.push({ id: 'c3', mcName: 'Cara', amount: 5, status: 'queued' });
+  const after = flushQueuedClaims(store, (name) => {
+    starts.push(`after:${name}`);
+    return true;
+  });
+  assert.deepEqual(after, { sent: 1, failed: 0 });
+  assert.equal(store.claims[2].status, 'paid');
+});
