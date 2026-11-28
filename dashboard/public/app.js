@@ -62,6 +62,9 @@ const VIEW_META = {
   servers: ['Servers', 'Bots grouped by the endpoint they connect to.'],
   scores: ['Scoreboard', 'Live sidebar scores, ranked across your fleet.'],
   proxies: ['Proxies', 'Automatic SOCKS5 egress — five bots per IP.'],
+  automation: ['Automation', 'Per-bot modules, deploy settings and grouped fleet control.'],
+  scripts: ['Scripts', 'Interval scripts, message triggers and global aliases.'],
+  payout: ['Payout', 'Balance, claims and the designated payer bot.'],
   bot: ['Bot profile', 'Live console, inventory, player state and scoreboard.'],
 };
 
@@ -81,6 +84,199 @@ function filteredBots() {
     return (b.name + ' ' + b.host + ':' + b.port).toLowerCase().includes(q);
   });
 }
+
+/* ── fleet groups / ops helpers ── */
+const isRunning = (bot) => !!bot && ['online', 'connecting', 'reconnecting'].includes(bot.status);
+const AUTOMATION_SWITCHES = [
+  { key: 'boneCollector', label: 'Bone collector', hint: 'Walk the spawner, loot the chest and sell the bones.' },
+  { key: 'mineAndSell', label: 'Mine & sell', hint: 'Dig the configured block, then sell and deposit the haul.' },
+  { key: 'inventoryCleaner', label: 'Inventory cleaner', hint: 'Shift-click unwanted stacks out, keep the bamboo.' },
+  { key: 'tpKiller', label: 'TPA killer', hint: 'Accept a target TPA request and run the attack loop.' },
+  { key: 'guiManager', label: 'GUI manager', hint: 'Enable the !gui, !click, !shift and !close helpers.' },
+  { key: 'scriptsEnabled', label: 'Scripts', hint: 'Run this bot’s interval and message-trigger scripts.' },
+];
+const TP_KILL_MODES = ['off', 'main', 'send', 'status'];
+const AUTH_MODES = ['offline', 'microsoft'];
+const GUARDED_QUICK = /^!\s*(?:quit|setlogin|linkdc)\b/i;
+const SCRIPT_GUARDED = /^!\s*(?:quit|setlogin|linkdc|reload)\b/i;
+
+function sortedBots(list) {
+  const arr = (list || []).slice();
+  const mode = state.groupSort || 'name';
+  const rank = { online: 0, connecting: 1, reconnecting: 2, banned: 3, error: 4, stopped: 5, offline: 6 };
+  arr.sort((a, b) => {
+    if (mode === 'status') return ((rank[a.status] == null ? 9 : rank[a.status]) - (rank[b.status] == null ? 9 : rank[b.status])) || String(a.name).localeCompare(String(b.name));
+    if (mode === 'running') return ((isRunning(a) ? 0 : 1) - (isRunning(b) ? 0 : 1)) || String(a.name).localeCompare(String(b.name));
+    return String(a.name).localeCompare(String(b.name));
+  });
+  return arr;
+}
+function fleetGroupSections() {
+  const bots = state.bots || [];
+  const groups = (state.groups || []).map((g) => ({
+    id: g.id,
+    name: g.name || 'Group',
+    color: g.color || '#46e08a',
+    bots: bots.filter((b) => Array.isArray(b.groupIds) && b.groupIds.includes(g.id)),
+  }));
+  const assigned = new Set();
+  groups.forEach((g) => g.bots.forEach((b) => assigned.add(b.id)));
+  const ungrouped = bots.filter((b) => !assigned.has(b.id));
+  return groups.concat([{ id: '__ungrouped', name: 'Ungrouped', color: '#8b8a92', bots: ungrouped, ungrouped: true }]);
+}
+function groupRunning(section) { return (section.bots || []).filter(isRunning).length; }
+function opsBotIdFor(kind) { return kind === 'scripts' ? state.scriptBotId : state.opsBotId; }
+function setOpsBotId(kind, id) { if (kind === 'scripts') state.scriptBotId = id; else state.opsBotId = id; }
+function opsBot(kind) {
+  const list = state.bots || [];
+  let id = opsBotIdFor(kind);
+  if (!findBot(id)) { id = list.length ? list[0].id : null; setOpsBotId(kind, id); }
+  return findBot(id);
+}
+function botPickerHtml(bot, kind, selectedId) {
+  const st = statusMeta(bot);
+  const gui = state.automation.get(bot.id);
+  const detail = kind === 'scripts'
+    ? ((state.scripts.get(bot.id) || []).length + ' script' + ((state.scripts.get(bot.id) || []).length === 1 ? '' : 's'))
+    : (gui && gui.guiManager ? 'GUI helpers on' : (isRunning(bot) ? 'running' : 'idle'));
+  return '<button class="opbot' + (bot.id === selectedId ? ' is-active' : '') + '" data-action="' + kind + '-pick" data-id="' + esc(bot.id) + '">'
+    + '<span class="opbot__av">' + esc(initial(bot.name)) + '<img src="/api/skin/' + encodeURIComponent(bot.name) + '?kind=head&size=48" alt="" loading="lazy" decoding="async" /></span>'
+    + '<span class="opbot__body"><b>' + esc(bot.name) + '</b><em>' + esc(serverLabel(bot)) + ' · ' + esc(detail) + '</em></span>'
+    + '<span class="status-dot ' + st.dot + '"></span>'
+    + '</button>';
+}
+function groupSectionHtml(section, kind, selectedId) {
+  const open = state.groupOpen[section.id] !== false;
+  const total = section.bots.length;
+  const running = groupRunning(section);
+  const bots = sortedBots(section.bots);
+  return '<section class="group' + (section.ungrouped ? ' group--loose' : '') + '" data-group="' + esc(section.id) + '">'
+    + '<header class="group__head">'
+    + '<button class="group__toggle" data-action="group-collapse" data-id="' + esc(section.id) + '" aria-expanded="' + String(open) + '">'
+    + '<span class="group__chev">' + icon('arrow') + '</span>'
+    + '<span class="group__dot" style="--g:' + esc(section.color) + '"></span>'
+    + '<b>' + esc(section.name) + '</b>'
+    + '<span class="group__count"><i></i>' + running + '/' + total + ' running</span>'
+    + '</button>'
+    + '<button class="icon-btn" data-action="group-sort" title="Sort bots by ' + esc(state.groupSort) + '" aria-label="Change sort order">' + icon('list') + '</button>'
+    + '</header>'
+    + (open ? '<div class="group__body">' + (bots.length
+      ? bots.map((b) => botPickerHtml(b, kind, selectedId)).join('')
+      : '<span class="group__empty">No bots in this group.</span>') + '</div>' : '')
+    + '</section>';
+}
+function groupedFleetHtml(kind, selectedId) {
+  const sections = fleetGroupSections();
+  const all = state.bots || [];
+  const running = all.filter(isRunning).length;
+  return '<div class="ops-groups__head"><div><b>Fleet groups</b><span>' + running + '/' + all.length + ' running</span></div>'
+    + '<button class="btn btn-ghost btn-sm" data-action="group-sort">' + icon('list') + '<span>Sorted: ' + esc(state.groupSort) + '</span></button></div>'
+    + (sections.length ? sections.map((s) => groupSectionHtml(s, kind, selectedId)).join('') : '<div class="group__empty">No groups yet.</div>');
+}
+
+/* ── automation helpers ── */
+function automationCache(id) { return state.automation.get(id) || null; }
+function automationDraftFor(id) { return state.automationDraft[id] || null; }
+function automationEffective(id) {
+  const base = automationCache(id) || {};
+  const draft = automationDraftFor(id);
+  return draft ? Object.assign({}, base, draft) : base;
+}
+function automationValue(cfg, key) {
+  const v = cfg ? cfg[key] : null;
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string') return v;
+  return '';
+}
+function coordInputs(botId, field, label, value) {
+  const c = value && typeof value === 'object' ? value : null;
+  const one = (axis) => '<input type="number" step="any" data-field="' + field + '.' + axis + '" value="' + (c && Number.isFinite(Number(c[axis])) ? Number(c[axis]) : '') + '" placeholder="' + axis.toUpperCase() + '" aria-label="' + esc(label) + ' ' + axis.toUpperCase() + '" />';
+  return '<div class="afield afield--coords"><span class="afield__label">' + esc(label) + '</span><div class="coords">' + one('x') + one('y') + one('z') + '</div></div>';
+}
+function automationFormHtml(bot) {
+  if (!bot) return '<div class="ops-empty">Select a bot to configure automation.</div>';
+  const id = bot.id;
+  const cfg = automationCache(id);
+  if (!cfg) return '<div class="ops-loading">' + icon('zap') + '<span>Loading automation for ' + esc(bot.name) + '…</span></div>';
+  const eff = automationEffective(id);
+  const dirty = !!automationDraftFor(id);
+  const sw = AUTOMATION_SWITCHES.map((s) => '<div class="afield afield--switch">'
+    + '<div class="afield__copy"><b>' + esc(s.label) + '</b><span>' + esc(s.hint) + '</span></div>'
+    + '<button class="switch' + (eff[s.key] ? ' is-on' : '') + '" type="button" role="switch" aria-checked="' + String(!!eff[s.key]) + '" data-action="automation-toggle" data-id="' + esc(id) + '" data-field="' + s.key + '"><span class="switch__track"><span class="switch__thumb"></span></span><span class="switch__label">' + (eff[s.key] ? 'On' : 'Off') + '</span></button>'
+    + '</div>').join('');
+  const textField = (field, label, value, hint) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><input type="text" data-field="' + field + '" value="' + esc(value == null ? '' : value) + '"' + (hint ? ' placeholder="' + esc(hint) + '"' : '') + ' /></label>';
+  const numField = (field, label, value, opts) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><input type="number" data-field="' + field + '" value="' + esc(value == null ? '' : value) + '"' + (opts || '') + ' /></label>';
+  const selectField = (field, label, options, value) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><select data-field="' + field + '">' + options.map((o) => '<option value="' + esc(o) + '"' + (o === value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select></label>';
+  return '<form class="ops-form automation-form" data-automation-form data-bot-id="' + esc(id) + '" autocomplete="off" onsubmit="return false">'
+    + '<div class="ops-form__head"><div><h3>' + esc(bot.name) + '</h3><p>' + esc(serverLabel(bot)) + ' · automation is off by default.</p></div>'
+    + '<span class="pill ' + (isRunning(bot) ? 'pill--online' : 'pill--offline') + '"><i></i>' + (isRunning(bot) ? 'running' : 'stopped') + '</span></div>'
+    + '<div class="ops-switches">' + sw + '</div>'
+    + '<div class="ops-form__grid">'
+    + numField('boneSlot', 'Bone collect slot (0–53)', eff.boneSlot, ' min="0" max="53" inputmode="numeric"')
+    + numField('boneDelayMs', 'Bone cycle delay (ms)', eff.boneDelayMs, ' min="1000" max="300000" step="500" inputmode="numeric"')
+    + textField('mineBlock', 'Mine block', eff.mineBlock, 'stone')
+    + numField('mineRadius', 'Mine radius', eff.mineRadius, ' min="1" max="64" inputmode="numeric"')
+    + textField('tpKillTarget', 'TPA kill target', eff.tpKillTarget, 'player name')
+    + selectField('tpKillMode', 'TPA kill mode', TP_KILL_MODES, eff.tpKillMode)
+    + coordInputs(id, 'boneSpawner', 'Bone spawner XYZ', eff.boneSpawner)
+    + coordInputs(id, 'boneChest', 'Bone chest XYZ', eff.boneChest)
+    + selectField('authMode', 'Auth mode (display only)', AUTH_MODES, eff.authMode)
+    + textField('botWebhook', 'Bot webhook (display only)', eff.botWebhook, 'https://discord.com/api/webhooks/…')
+    + '</div>'
+    + '<p class="ops-note">' + icon('lock') + '<span>Auth mode and webhook are stored for reference only. The dashboard never asks for or stores a payout password.</span></p>'
+    + '<div class="dirtybar' + (dirty ? ' is-on' : '') + '" data-f="automation-dirty"' + (dirty ? '' : ' hidden') + '>'
+    + '<span>' + icon('alert') + 'Unsaved changes</span>'
+    + '<div><button class="btn btn-primary btn-sm" type="button" data-action="automation-save" data-id="' + esc(id) + '">' + icon('check') + '<span>Save</span></button>'
+    + '<button class="btn btn-ghost btn-sm" type="button" data-action="automation-discard" data-id="' + esc(id) + '">Discard</button></div>'
+    + '</div>'
+    + '</form>';
+}
+function setDraftField(id, field, value) {
+  const draft = state.automationDraft[id] || {};
+  if (field.includes('.')) {
+    const parts = field.split('.');
+    const key = parts[0];
+    const axis = parts[1];
+    const current = draft[key] && typeof draft[key] === 'object' ? Object.assign({}, draft[key]) : {};
+    current[axis] = value;
+    draft[key] = current;
+  } else {
+    draft[field] = value;
+  }
+  state.automationDraft[id] = draft;
+}
+function automationPatchFromDraft(id) {
+  const draft = automationDraftFor(id);
+  const patch = {};
+  if (!draft) return patch;
+  Object.keys(draft).forEach((key) => {
+    if (key === 'boneSpawner' || key === 'boneChest') {
+      const c = draft[key] || {};
+      const x = Number(c.x); const y = Number(c.y); const z = Number(c.z);
+      if (c.x !== '' && c.y !== '' && c.z !== '' && [x, y, z].every(Number.isFinite)) patch[key] = { x: x, y: y, z: z };
+      else patch[key] = null;
+      return;
+    }
+    patch[key] = draft[key];
+  });
+  return patch;
+}
+function refreshDirtyBar(id) {
+  const dirty = !!automationDraftFor(id);
+  $$('[data-f="automation-dirty"]').forEach((el) => {
+    const form = el.closest('[data-automation-form]');
+    if (form && form.getAttribute('data-bot-id') !== id) return;
+    el.hidden = !dirty;
+    el.classList.toggle('is-on', dirty);
+  });
+}
+function syncGuiQuickActions(id) {
+  const cfg = automationEffective(id);
+  const on = !!(cfg && cfg.guiManager === true);
+  $$('.quick--gui[data-id="' + id + '"]').forEach((el) => { el.classList.toggle('hidden', !on); el.disabled = !on; });
+}
+
 
 /* ── item icons ── */
 function assetVersion(version) { return /^\d+\.\d+(\.\d+)?$/.test(String(version || '')) ? version : '1.20.1'; }
@@ -197,11 +393,13 @@ const state = {
   authed: false,
   loading: true,
   bots: [],
+  groups: [],
   stats: {},
   view: 'dashboard',
   query: '',
   filter: 'all',
   botId: null,
+  botTab: 'terminal',
   logs: new Map(),
   invs: new Map(),
   proxy: null,
@@ -218,7 +416,17 @@ const state = {
   _tabTarget: null,
   _snapTimer: null,
   _prefetch: {},
-  _inflight: { logs: {}, inv: {} },
+  _inflight: { logs: {}, inv: {}, automation: {}, scripts: {}, discord: {} },
+  groupSort: 'name',
+  groupOpen: {},
+  opsBotId: null,
+  scriptBotId: null,
+  automation: new Map(),
+  automationDraft: {},
+  scripts: new Map(),
+  aliases: null,
+  discord: new Map(),
+  payout: null,
 };
 
 /* ── api ── */
@@ -232,6 +440,7 @@ async function api(path, opts) {
   let data = null;
   try { data = await res.json(); } catch (e) { data = null; }
   if (res.status === 401) { showLogin(); throw new Error('Session expired'); }
+  if (opts.raw) return { status: res.status, ok: res.ok, data: data };
   if (!res.ok) throw new Error((data && data.error) || 'Request failed (' + res.status + ')');
   return data;
 }
@@ -258,6 +467,7 @@ async function enterApp() {
     const next = Array.isArray(data.bots) ? data.bots : [];
     const changed = fleetSig(state.bots) !== fleetSig(next);
     state.bots = next;
+    state.groups = Array.isArray(data.groups) ? data.groups : [];
     state.stats = data.stats || {};
     state.loading = false;
     state.lastSyncAt = Date.now();
@@ -294,6 +504,12 @@ function connectSSE() {
   wrap('bot', (d) => onBot(d.bot));
   wrap('stats', (d) => onStats(d));
   wrap('log', (d) => onLog(d));
+  wrap('automation', (d) => onAutomationEvent(d));
+  wrap('script', (d) => onScriptEvent(d));
+  wrap('payout', (d) => onPayoutEvent(d));
+  wrap('discord', (d) => onDiscordEvent(d));
+  wrap('disruption', (d) => onDisruptionEvent(d));
+  wrap('group', (d) => onGroupEvent(d));
   wrap('removed', (d) => { if (d && d.id) { state.bots = state.bots.filter((b) => b.id !== d.id); renderAll(); scheduleSnapshot(); } });
   es.addEventListener('ping', () => bumpSse());
   es.addEventListener('hello', () => {
@@ -330,6 +546,7 @@ function resync() {
     const changed = fleetSig(state.bots) !== fleetSig(next);
     state.bots = next;
     state.stats = d.stats || {};
+    state.groups = Array.isArray(d.groups) ? d.groups : [];
     state.lastSyncAt = Date.now();
     if (changed) renderAll();
     else { renderSidebar(); patchAggregates(); }
@@ -369,7 +586,7 @@ function updateChrome() {
   $('#page-title').textContent = meta[0];
   $('#page-sub').textContent = meta[1];
   document.title = (state.view === 'bot' ? 'Bot profile' : meta[0]) + ' · MCBot Control';
-  $$('.nav__item[data-view], .mobilenav__item[data-view]').forEach((el) => el.classList.toggle('is-active', el.dataset.view === state.view));
+  $$('.nav__item[data-view], .mobilenav__item[data-view], .subnav__item[data-view]').forEach((el) => el.classList.toggle('is-active', el.dataset.view === state.view));
 }
 function renderSidebar() {
   const stats = getStats();
@@ -826,29 +1043,33 @@ function botPageHtml() {
     + playerCardHtml(bot)
     + '<div class="bp-stats">' + metricsHtml + '</div>'
     + '<div class="bp-tabs" role="tablist">'
-    + '<button class="is-active" data-bp-scroll="bp-console">' + icon('terminal') + '<span>Console</span></button>'
-    + '<button data-bp-scroll="bp-inventory">' + icon('layers') + '<span>Inventory</span></button>'
-    + '<button data-bp-scroll="bp-score">' + icon('trophy') + '<span>Scoreboard</span></button>'
+    + [['terminal', 'Terminal', 'terminal'], ['config', 'Configuration', 'zap'], ['inv', 'Live Inventory', 'layers'], ['scripts', 'Scripts & Actions', 'list']]
+      .map((t) => '<button type="button" role="tab" aria-selected="' + String(state.botTab === t[0]) + '" data-action="bot-tab" data-tab="' + t[0] + '"' + (state.botTab === t[0] ? ' class="is-active"' : '') + '>' + icon(t[2]) + '<span>' + t[1] + '</span></button>').join('')
     + '</div>'
     + '<div class="sheet">'
-    + '<section class="bpsec" id="bp-console">'
-    + '<div class="bpsec__head"><span class="bpsec__num">01</span><h3>Console</h3><span class="bpsec__rule"></span><span class="bpsec__sub">Live output from ' + esc(bot.name) + ' — system, chat, sent and errors.</span></div>'
+    + '<section class="bpsec bp-tabpane" data-bp-pane="terminal"' + (state.botTab === 'terminal' ? '' : ' hidden') + '>'
+    + '<div class="bpsec__head"><span class="bpsec__num">01</span><h3>Terminal</h3><span class="bpsec__rule"></span><span class="bpsec__sub">Live output from ' + esc(bot.name) + ' — system, chat, sent and errors.</span></div>'
     + '<div class="console" id="bp-console-lines"><div class="console-empty">' + icon('terminal') + '<span>Console is quiet</span></div></div>'
     + '<form class="console-composer" id="bot-command-form" data-id="' + esc(bot.id) + '" autocomplete="off">'
     + '<input id="bot-command-input" type="text" maxlength="250" placeholder="Message or /command for ' + esc(bot.name) + '…" aria-label="Command for ' + esc(bot.name) + '" spellcheck="false" />'
     + '<button class="btn btn-primary" type="submit">' + icon('send') + '<span>Send</span></button>'
-    + '</form></section>'
-    + '<section class="bpsec" id="bp-inventory">'
-    + '<div class="bpsec__head"><span class="bpsec__num">02</span><h3>Inventory</h3><span class="bpsec__rule"></span><span class="bpsec__sub">All 36 slots — crafting, result, armour, off-hand, storage and hotbar.</span></div>'
+    + '</form>'
+    + '<div class="bpsec bpsec--nested" data-f="scoreboard" data-sig="' + esc(scoreSig(bot)) + '">' + scoreboardHtml(bot) + '</div>'
+    + '</section>'
+    + '<section class="bpsec bp-tabpane" data-bp-pane="config"' + (state.botTab === 'config' ? '' : ' hidden') + '>'
+    + '<div class="bpsec__head"><span class="bpsec__num">02</span><h3>Configuration</h3><span class="bpsec__rule"></span><span class="bpsec__sub">Automation modules and deploy settings for ' + esc(bot.name) + '.</span></div>'
+    + '<div id="bp-config-root"></div></section>'
+    + '<section class="bpsec bp-tabpane" data-bp-pane="inv"' + (state.botTab === 'inv' ? '' : ' hidden') + '>'
+    + '<div class="bpsec__head"><span class="bpsec__num">03</span><h3>Live Inventory</h3><span class="bpsec__rule"></span><span class="bpsec__sub">All 36 slots — crafting, result, armour, off-hand, storage and hotbar.</span></div>'
     + '<div id="bp-inv-root"></div></section>'
-    + '<section class="bpsec" id="bp-score">'
-    + '<div class="bpsec__head"><span class="bpsec__num">03</span><h3>Scoreboard</h3><span class="bpsec__rule"></span><span class="bpsec__sub">The server sidebar exactly as ' + esc(bot.name) + ' sees it.</span></div>'
-    + '<div data-f="scoreboard" data-sig="' + esc(scoreSig(bot)) + '">' + scoreboardHtml(bot) + '</div></section>'
+    + '<section class="bpsec bp-tabpane" data-bp-pane="scripts"' + (state.botTab === 'scripts' ? '' : ' hidden') + '>'
+    + '<div class="bpsec__head"><span class="bpsec__num">04</span><h3>Scripts & Actions</h3><span class="bpsec__rule"></span><span class="bpsec__sub">Quick chat actions, scripts, aliases and the Discord bridge for ' + esc(bot.name) + '.</span></div>'
+    + '<div id="bp-scripts-root"></div></section>'
     + '</div>';
 }
 function patchBotPage(bot) {
   const root = $('#view');
-  if (!root || !root.querySelector('.bot-hero')) return;
+  if (!root || !root.querySelector('.pcard')) return;
   const st = statusMeta(bot);
   const d = bot.detail || {};
   const xp = (d && d.xp) || { level: 0, points: 0 };
@@ -1088,6 +1309,313 @@ function proxyPost(body, title, msg) {
   });
 }
 
+/* ── quick chat actions ── */
+// Exactly these eight reach the chat route; !quit / !setlogin / !linkdc are
+// never offered anywhere in the UI.
+const QUICK_COMMANDS = [
+  { cmd: '!bones', label: 'Bones', hint: 'Collect + sell bones' },
+  { cmd: '!invclean', label: 'Clean inv', hint: 'Drop unwanted stacks' },
+  { cmd: '!stats', label: 'Stats', hint: 'Read the bot stats' },
+  { cmd: '!reload', label: 'Reload config', hint: 'Runtime config reload', reload: true },
+  { cmd: '!gui', label: 'GUI', hint: 'Open the container GUI', gui: true },
+  { cmd: '!click', label: 'Click', hint: 'Click a slot by name', gui: true },
+  { cmd: '!shift', label: 'Shift', hint: 'Shift-click a slot', gui: true },
+  { cmd: '!close', label: 'Close', hint: 'Close the open GUI', gui: true },
+];
+const QUICK_WHITELIST = QUICK_COMMANDS.map((q) => q.cmd);
+function quickActionsHtml(bot) {
+  const eff = automationEffective(bot.id);
+  const guiOn = eff.guiManager === true;
+  return '<div class="quick" data-f="quick-actions">'
+    + QUICK_COMMANDS.map((q) => '<button class="btn btn-ghost btn-sm quick' + (q.gui ? ' quick--gui' : '') + (q.reload ? ' quick--reload' : '') + '" type="button" data-action="quick" data-id="' + esc(bot.id) + '" data-cmd="' + esc(q.cmd) + '"'
+      + (q.gui && !guiOn ? ' hidden disabled title="Enable the GUI manager module first"' : ' title="' + esc(q.hint) + '"')
+      + '>' + icon(q.gui ? 'edit' : (q.reload ? 'restart' : 'zap')) + '<span>' + esc(q.label) + '</span></button>').join('')
+    + '</div>'
+    + '<p class="ops-note">' + icon('zap') + '<span>!reload performs a runtime config reload. GUI helpers (!gui, !click, !shift, !close) need the GUI manager module.</span></p>';
+}
+function sendQuick(botId, cmd) {
+  if (!botId || QUICK_WHITELIST.indexOf(cmd) === -1) return Promise.resolve();
+  if (GUARDED_QUICK.test(cmd)) return Promise.resolve();
+  return api('/api/bots/' + botId + '/chat', { method: 'POST', body: JSON.stringify({ message: cmd }) })
+    .then(() => toast('ok', 'Sent', cmd))
+    .catch((e) => toast('err', 'Send failed', e.message));
+}
+
+/* ── operations data loaders ── */
+function loadAutomation(id) {
+  if (!id || state._inflight.automation[id]) return Promise.resolve();
+  state._inflight.automation[id] = 1;
+  return api('/api/bots/' + id + '/automation').then((d) => {
+    if (d && d.automation) {
+      state.automation.set(id, d.automation);
+      patchAutomationFor(id);
+    }
+  }).catch(() => {}).finally(() => { delete state._inflight.automation[id]; });
+}
+function loadScripts(id) {
+  if (!id || state._inflight.scripts[id]) return Promise.resolve();
+  state._inflight.scripts[id] = 1;
+  return api('/api/bots/' + id + '/scripts').then((d) => {
+    if (d && Array.isArray(d.scripts)) {
+      state.scripts.set(id, d.scripts);
+      patchScriptsFor(id);
+    }
+  }).catch(() => {}).finally(() => { delete state._inflight.scripts[id]; });
+}
+function loadAliases() {
+  return api('/api/aliases').then((d) => {
+    if (d && Array.isArray(d.aliases)) {
+      state.aliases = d.aliases;
+      patchAliases();
+    }
+  }).catch(() => {});
+}
+function loadPayout() {
+  return api('/api/payout').then((d) => {
+    if (d && d.payout) {
+      state.payout = d.payout;
+      patchPayout();
+    }
+  }).catch(() => {});
+}
+function loadDiscord(id) {
+  if (!id || state._inflight.discord[id]) return Promise.resolve();
+  state._inflight.discord[id] = 1;
+  return api('/api/bots/' + id + '/discord').then((d) => {
+    if (d && d.discord) {
+      state.discord.set(id, d.discord);
+      patchDiscordFor(id);
+    }
+  }).catch(() => {}).finally(() => { delete state._inflight.discord[id]; });
+}
+function discordFormHtml(id, cfg, global) {
+  const token = cfg && cfg.token ? cfg.token : '';
+  return '<form class="ops-form discord-form" data-discord-form data-bot-id="' + esc(id) + '" autocomplete="off" onsubmit="return false">'
+    + '<div class="ops-form__head"><div><h3>' + (global ? 'Payout Discord bridge' : 'Discord bridge') + '</h3><p>' + (global ? 'Relays payout confirmations to your channel.' : 'Mirrors ' + esc(id ? 'this bot' : '') + ' chat to a Discord channel.') + '</p></div>'
+    + '<span class="pill ' + (cfg && cfg.enabled ? 'pill--online' : 'pill--offline') + '"><i></i>' + (cfg && cfg.enabled ? 'enabled' : 'off') + '</span></div>'
+    + '<div class="ops-form__grid">'
+    + '<label class="afield"><span class="afield__label">Bot token</span><input type="password" data-dfield="token" value="' + esc(token) + '" placeholder="paste a token, or keep ********" autocomplete="new-password" /></label>'
+    + '<label class="afield"><span class="afield__label">Guild ID</span><input type="text" data-dfield="guildId" value="' + esc(cfg && cfg.guildId ? cfg.guildId : '') + '" placeholder="discord server id" /></label>'
+    + '<label class="afield"><span class="afield__label">Channel ID</span><input type="text" data-dfield="channelId" value="' + esc(cfg && cfg.channelId ? cfg.channelId : '') + '" placeholder="discord channel id" /></label>'
+    + '<label class="check"><input type="checkbox" data-dfield="enabled"' + (cfg && cfg.enabled ? ' checked' : '') + ' /> Enable bridge</label>'
+    + '</div>'
+    + '<p class="ops-note">' + icon('lock') + '<span>The stored token is echoed as ******** — sending ******** back keeps it, an empty field clears it. The raw token is never shown.</span></p>'
+    + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="discord-link" data-id="' + esc(id) + '">' + icon('shield') + '<span>Save Discord link</span></button></div>'
+    + '</form>';
+}
+function botDiscordFor(id) {
+  if (state.discord.has(id)) return state.discord.get(id);
+  const p = state.payout;
+  if (p && p.perBotDiscord && p.perBotDiscord[id]) return p.perBotDiscord[id];
+  return null;
+}
+function scriptRowHtml(s, bot) {
+  const isInterval = s.type === 'interval';
+  const actionText = s.action && s.action.value ? (s.action.type === 'command' ? s.action.value : s.action.value) : '';
+  return '<div class="srow' + (s.enabled ? ' is-on' : '') + '" data-script-id="' + esc(s.id) + '">'
+    + '<span class="srow__type">' + esc(isInterval ? 'interval' : 'trigger') + '</span>'
+    + '<span class="srow__main"><b>' + esc(s.name || s.id) + '</b>'
+    + '<em>' + esc(isInterval ? ('every ' + fmtDuration(s.interval || 0)) : ('on ' + esc(s.trigger || 'message'))) + ' → ' + esc(actionText) + (s.cooldown ? ' · cooldown ' + fmtDuration(s.cooldown) : '') + '</em></span>'
+    + '<span class="srow__btns">'
+    + '<button class="icon-btn" type="button" data-action="script-toggle" data-id="' + esc(bot.id) + '" data-script="' + esc(s.id) + '" title="' + (s.enabled ? 'Disable' : 'Enable') + '" aria-label="' + (s.enabled ? 'Disable' : 'Enable') + ' script">' + icon(s.enabled ? 'pause' : 'play') + '</button>'
+    + '<button class="icon-btn icon-btn--danger" type="button" data-action="script-delete" data-id="' + esc(bot.id) + '" data-script="' + esc(s.id) + '" title="Delete script" aria-label="Delete script">' + icon('trash') + '</button>'
+    + '</span></div>';
+}
+function scriptsManagerHtml(bot) {
+  if (!bot) return '<div class="ops-empty">Select a bot to manage its scripts.</div>';
+  const list = state.scripts.get(bot.id) || [];
+  const loaded = state.scripts.has(bot.id);
+  return '<div class="scripts-manager" data-f="scripts-manager" data-bot-id="' + esc(bot.id) + '">'
+    + '<div class="ops-actions ops-actions--wrap">'
+    + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="start">' + icon('play') + '<span>Start scripts</span></button>'
+    + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="stop">' + icon('stop') + '<span>Stop scripts</span></button>'
+    + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="reload">' + icon('restart') + '<span>Reload scripts</span></button>'
+    + '</div>'
+    + '<div class="srows" data-f="script-rows">'
+    + (loaded && list.length ? list.map((s) => scriptRowHtml(s, bot)).join('') : '<div class="group__empty">' + (loaded ? 'No scripts on this bot yet.' : 'Loading scripts…') + '</div>')
+    + '</div>'
+    + '<form class="ops-form script-add-form" data-script-add data-bot-id="' + esc(bot.id) + '" autocomplete="off" onsubmit="return false">'
+    + '<h4>Add a script</h4>'
+    + '<div class="ops-form__grid">'
+    + '<label class="afield"><span class="afield__label">Type</span><select name="type"><option value="interval">interval</option><option value="message-trigger">message-trigger</option></select></label>'
+    + '<label class="afield"><span class="afield__label">Trigger (message-trigger)</span><input type="text" name="trigger" placeholder="text to match" /></label>'
+    + '<label class="afield"><span class="afield__label">Interval ms (interval)</span><input type="number" name="interval" min="1000" step="500" value="5000" inputmode="numeric" /></label>'
+    + '<label class="afield"><span class="afield__label">Cooldown ms</span><input type="number" name="cooldown" min="0" step="500" value="0" inputmode="numeric" /></label>'
+    + '<label class="afield"><span class="afield__label">Action type</span><select name="actionType"><option value="chat">chat</option><option value="command">command</option></select></label>'
+    + '<label class="afield"><span class="afield__label">Action value</span><input type="text" name="actionValue" placeholder="chat text, or a /command" /></label>'
+    + '</div>'
+    + '<p class="ops-note">' + icon('alert') + '<span>Command actions must start with /. Dangerous commands (!quit, !setlogin, !linkdc, !reload) are rejected.</span></p>'
+    + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="script-add" data-id="' + esc(bot.id) + '">' + icon('plus') + '<span>Add script</span></button></div>'
+    + '</form>'
+    + '</div>';
+}
+function aliasesManagerHtml() {
+  const list = state.aliases;
+  return '<div class="aliases-manager" data-f="aliases-manager">'
+    + '<div class="ops-actions"><button class="btn btn-ghost btn-sm" type="button" data-action="alias-reload">' + icon('restart') + '<span>Reload aliases</span></button></div>'
+    + '<div class="srows" data-f="alias-rows">'
+    + (Array.isArray(list) && list.length
+      ? list.map((a) => '<div class="srow" data-alias="' + esc(a.shortcut) + '"><span class="srow__type">alias</span><span class="srow__main"><b>' + esc(a.shortcut) + '</b><em>→ ' + esc(a.command) + '</em></span><span class="srow__btns"><button class="icon-btn icon-btn--danger" type="button" data-action="alias-delete" data-alias="' + esc(a.shortcut) + '" title="Delete alias" aria-label="Delete alias">' + icon('trash') + '</button></span></div>').join('')
+      : '<div class="group__empty">' + (Array.isArray(list) ? 'No global aliases yet.' : 'Loading aliases…') + '</div>')
+    + '</div>'
+    + '<form class="ops-form alias-add-form" data-alias-add autocomplete="off" onsubmit="return false">'
+    + '<h4>Add a global alias</h4>'
+    + '<div class="ops-form__grid">'
+    + '<label class="afield"><span class="afield__label">Alias</span><input type="text" name="alias" placeholder="!sellall" /></label>'
+    + '<label class="afield"><span class="afield__label">Command</span><input type="text" name="text" placeholder="/sell all" /></label>'
+    + '</div>'
+    + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="alias-add">' + icon('plus') + '<span>Add alias</span></button></div>'
+    + '</form>'
+    + '</div>';
+}
+function payoutSummaryHtml(p) {
+  const payer = findBot(p.payoutBotId);
+  return '<div class="pxstats payout-summary">'
+    + '<div class="pxstat is-gold"><span>Balance</span><b>' + esc(fmtCompact(p.balance)) + '</b><em>' + esc(String(p.balance)) + '</em></div>'
+    + '<div class="pxstat"><span>Total paid</span><b>' + esc(fmtCompact(p.totalPaid)) + '</b><em>' + esc(String(p.totalPaid)) + '</em></div>'
+    + '<div class="pxstat"><span>Per payout</span><b>' + esc(p.payoutAmount) + '</b><em>amount string</em></div>'
+    + '<div class="pxstat"><span>Payer bot</span><b>' + esc(payer ? payer.name : (p.payoutBotId || 'none')) + '</b><em>' + (p.payerOnline ? 'online' : 'offline — claims queue') + '</em></div>'
+    + '<div class="pxstat"><span>Auth mode</span><b>' + esc(p.authMode) + '</b><em>display only</em></div>'
+    + '</div>';
+}
+function claimsTableHtml(p) {
+  const claims = (p && Array.isArray(p.claims)) ? p.claims.slice().reverse().slice(0, 60) : [];
+  if (!claims.length) return '<div class="group__empty">No payout claims yet.</div>';
+  return '<div class="ptable-wrap"><table class="ptable"><thead><tr><th>Player</th><th>Amount</th><th>Status</th><th>Created</th><th>Note</th></tr></thead><tbody>'
+    + claims.map((c) => '<tr class="pclaim pclaim--' + esc(c.status || 'queued') + '">'
+      + '<td>' + esc(c.mcName || c.mcUsername || '—') + '</td>'
+      + '<td>' + esc(String(c.amount == null ? '' : c.amount)) + '</td>'
+      + '<td><span class="pill ' + (c.status === 'paid' ? 'pill--online' : (c.status === 'failed' ? 'pill--error' : 'pill--connecting')) + '"><i></i>' + esc(c.status || 'queued') + '</span></td>'
+      + '<td>' + esc(c.createdAt ? String(c.createdAt).slice(0, 19).replace('T', ' ') : '—') + '</td>'
+      + '<td class="ptable__note">' + esc(c.lastError || c.reason || '') + '</td>'
+      + '</tr>').join('')
+    + '</tbody></table></div>';
+}
+function payoutBodyHtml(p) {
+  const bots = state.bots || [];
+  return (p ? payoutSummaryHtml(p) : '<div class="ops-loading">' + icon('crown') + '<span>Loading payout state…</span></div>')
+    + (p ? '<div class="dash__cols payout-cols">'
+      + '<section class="panel"><div class="panel__head"><div><div class="panel__title">' + icon('list') + '<h3>Claims</h3></div><p class="panel__sub">Queued, paying, paid and failed claims.</p></div></div>'
+      + '<div data-f="payout-claims">' + claimsTableHtml(p) + '</div></section>'
+      + '<section class="panel payout-forms"><div class="panel__head"><div><div class="panel__title">' + icon('crown') + '<h3>Update & pay</h3></div></div></div>'
+      + '<form class="ops-form" data-payout-update autocomplete="off" onsubmit="return false">'
+      + '<h4>Update payout settings</h4>'
+      + '<div class="ops-form__grid">'
+      + '<label class="afield"><span class="afield__label">Payer bot</span><select name="payoutBotId">'
+      + '<option value="">— none —</option>'
+      + bots.map((b) => '<option value="' + esc(b.id) + '"' + (p.payoutBotId === b.id ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('')
+      + '</select></label>'
+      + '<label class="afield"><span class="afield__label">Payout amount</span><input type="text" name="payoutAmount" value="' + esc(p.payoutAmount) + '" placeholder="50M" /></label>'
+      + '<label class="afield"><span class="afield__label">Balance</span><input type="number" name="balance" min="0" step="any" value="' + esc(String(p.balance)) + '" inputmode="numeric" /></label>'
+      + '<label class="afield"><span class="afield__label">Auth mode</span><select name="authMode">'
+      + AUTH_MODES.map((m) => '<option value="' + esc(m) + '"' + (p.authMode === m ? ' selected' : '') + '>' + esc(m) + '</option>').join('')
+      + '</select></label>'
+      + '</div>'
+      + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="payout-update">' + icon('check') + '<span>Save payout settings</span></button></div>'
+      + '</form>'
+      + '<form class="ops-form" data-payout-pay autocomplete="off" onsubmit="return false">'
+      + '<h4>Pay a player</h4>'
+      + '<div class="ops-form__grid">'
+      + '<label class="afield"><span class="afield__label">Minecraft username</span><input type="text" name="mcName" maxlength="32" placeholder="Steve" required /></label>'
+      + '<label class="afield"><span class="afield__label">Amount (blank = per payout)</span><input type="text" name="amount" placeholder="' + esc(p.payoutAmount) + '" /></label>'
+      + '</div>'
+      + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="payout-pay">' + icon('send') + '<span>Send payout</span></button></div>'
+      + '</form>'
+      + (p.discord ? '<h4 class="payout-discord__title">Payout Discord link</h4>' + discordFormHtml('', p.discord, true) : '')
+      + '</section></div>' : '');
+}
+function payoutViewHtml() {
+  const p = state.payout;
+  return '<div class="page-head"><div><span class="eyebrow"><i></i> Payout</span><h2>Payout</h2><p>Balance, claims and the designated payer bot. The payer sends /pay from its own account.</p></div></div>'
+    + '<div id="payout-root" data-f="payout-root">' + payoutBodyHtml(p) + '</div>';
+}
+function automationViewHtml() {
+  const bot = opsBot('automation');
+  return '<div class="page-head"><div><span class="eyebrow"><i></i> Operations</span><h2>Automation</h2><p>Per-bot modules, deploy settings and grouped fleet control.</p></div></div>'
+    + '<div class="ops-layout"><aside class="ops-side" data-f="ops-groups">' + groupedFleetHtml('automation', bot ? bot.id : null) + '</aside>'
+    + '<div class="ops-main" data-f="ops-form-root">' + automationFormHtml(bot) + '</div></div>';
+}
+function scriptsViewHtml() {
+  const bot = opsBot('scripts');
+  return '<div class="page-head"><div><span class="eyebrow"><i></i> Operations</span><h2>Scripts</h2><p>Interval scripts, message triggers and global aliases.</p></div></div>'
+    + '<div class="ops-layout"><aside class="ops-side" data-f="ops-groups">' + groupedFleetHtml('scripts', bot ? bot.id : null) + '</aside>'
+    + '<div class="ops-main" data-f="scripts-root">' + scriptsManagerHtml(bot) + aliasesManagerHtml() + '</div></div>';
+}
+
+/* ── targeted patches for the new views ── */
+function patchOpsGroups() {
+  const el = $('[data-f="ops-groups"]');
+  if (!el) return;
+  if (state.view === 'scripts') { el.innerHTML = groupedFleetHtml('scripts', opsBotIdFor('scripts')); patchScriptsFor(opsBotIdFor('scripts')); }
+  else if (state.view === 'automation') { el.innerHTML = groupedFleetHtml('automation', opsBotIdFor('automation')); }
+}
+function patchAutomationFor(id) {
+  if (!id) return;
+  const root = $('[data-f="ops-form-root"]');
+  if (root && state.view === 'automation' && opsBotIdFor('automation') === id) root.innerHTML = automationFormHtml(opsBot('automation'));
+  const pane = $('#bp-config-root');
+  if (pane && state.view === 'bot' && state.botId === id) {
+    pane.innerHTML = automationFormHtml(findBot(id));
+    syncGuiQuickActions(id);
+  }
+}
+function patchScriptsFor(id) {
+  if (!id) return;
+  const root = $('[data-f="scripts-root"]');
+  if (root && state.view === 'scripts' && opsBotIdFor('scripts') === id) root.innerHTML = scriptsManagerHtml(opsBot('scripts')) + aliasesManagerHtml();
+  const pane = $('#bp-scripts-root');
+  if (pane && state.view === 'bot' && state.botId === id) pane.innerHTML = botScriptsPaneHtml(findBot(id));
+}
+function patchAliases() {
+  const rows = $('[data-f="aliases-manager"]');
+  if (rows && state.view === 'scripts') rows.outerHTML = aliasesManagerHtml();
+  const pane = $('#bp-scripts-root');
+  if (pane && state.view === 'bot' && state.botId) pane.innerHTML = botScriptsPaneHtml(findBot(state.botId));
+}
+function patchPayout() {
+  const root = $('#payout-root');
+  if (root && state.view === 'payout') root.innerHTML = payoutBodyHtml(state.payout);
+}
+function patchDiscordFor(id) {
+  const pane = $('#bp-scripts-root');
+  if (pane && state.view === 'bot' && state.botId === id) pane.innerHTML = botScriptsPaneHtml(findBot(id));
+  if (state.payout && state.view === 'payout' && !id) patchPayout();
+}
+function botConfigPaneHtml(bot) {
+  return automationFormHtml(bot);
+}
+function botScriptsPaneHtml(bot) {
+  if (!bot) return '<div class="ops-empty">Bot not found.</div>';
+  return '<div class="bot-scripts-pane">' + quickActionsHtml(bot) + '<div class="panel__divider"></div>' + scriptsManagerHtml(bot) + '<div class="panel__divider"></div>' + discordFormHtml(bot.id, botDiscordFor(bot.id), false) + '</div>';
+}
+function renderBotConfigPane() {
+  const pane = $('#bp-config-root'); if (!pane) return;
+  const bot = findBot(state.botId);
+  pane.innerHTML = botConfigPaneHtml(bot);
+  syncGuiQuickActions(state.botId);
+}
+function renderBotScriptsPane() {
+  const pane = $('#bp-scripts-root'); if (!pane) return;
+  pane.innerHTML = botScriptsPaneHtml(findBot(state.botId));
+  syncGuiQuickActions(state.botId);
+}
+function switchBotTab(tab) {
+  const known = ['terminal', 'config', 'inv', 'scripts'];
+  if (known.indexOf(tab) === -1) return;
+  state.botTab = tab;
+  $$('.bp-tabpane').forEach((p) => { p.hidden = p.getAttribute('data-bp-pane') !== tab; });
+  $$('.bp-tabs button').forEach((b) => {
+    const on = b.getAttribute('data-tab') === tab;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  if (!state.botId) return;
+  if (tab === 'config') { renderBotConfigPane(); loadAutomation(state.botId); }
+  else if (tab === 'scripts') { renderBotScriptsPane(); loadScripts(state.botId); loadAutomation(state.botId); loadDiscord(state.botId); }
+  else if (tab === 'terminal') { renderBotConsole(); }
+  else if (tab === 'inv') { renderBotInventory(); loadBotInventory(state.botId); }
+}
+
 /* ── views ── */
 function renderView() {
   if (state._pxPoll) { clearInterval(state._pxPoll); state._pxPoll = null; }
@@ -1095,18 +1623,40 @@ function renderView() {
   else if (state.view === 'servers') $('#view').innerHTML = serversHtml();
   else if (state.view === 'scores') $('#view').innerHTML = scoresHtml();
   else if (state.view === 'proxies') $('#view').innerHTML = proxiesHtml();
+  else if (state.view === 'automation') $('#view').innerHTML = automationViewHtml();
+  else if (state.view === 'scripts') $('#view').innerHTML = scriptsViewHtml();
+  else if (state.view === 'payout') $('#view').innerHTML = payoutViewHtml();
   else $('#view').innerHTML = dashboardHtml();
   afterRender();
 }
 function afterRender() {
   if (state.view === 'dashboard') { bindCards(); bindParallax(); }
   else if (state.view === 'bot') {
-    bindSectionSpy();
-    if (state.botId) { renderBotConsole(); renderBotInventory(); }
+    if (state.botId) {
+      renderBotConsole();
+      renderBotInventory();
+      renderBotConfigPane();
+      renderBotScriptsPane();
+      // Lazy-load only the data the open tab (and its cache) actually needs.
+      loadAutomation(state.botId);
+      if (state.botTab === 'scripts') { loadScripts(state.botId); loadDiscord(state.botId); }
+    }
   }
   else if (state.view === 'proxies') {
     loadProxies(true);
     state._pxPoll = setInterval(() => { if (state.view === 'proxies') loadProxies(false); }, 6000);
+  }
+  else if (state.view === 'automation') {
+    const bot = opsBot('automation');
+    if (bot) loadAutomation(bot.id);
+  }
+  else if (state.view === 'scripts') {
+    const bot = opsBot('scripts');
+    if (bot) loadScripts(bot.id);
+    loadAliases();
+  }
+  else if (state.view === 'payout') {
+    loadPayout();
   }
 }
 function updateUptimes() {
@@ -1117,7 +1667,7 @@ function updateUptimes() {
 }
 function switchView(view, push) {
   if (push === undefined) push = true;
-  if (!['dashboard', 'servers', 'scores', 'proxies', 'bot'].includes(view)) return;
+  if (!['dashboard', 'servers', 'scores', 'proxies', 'automation', 'scripts', 'payout', 'bot'].includes(view)) return;
   if (state.view === view && view !== 'bot') return;
   state.view = view;
   if (view === 'bot') hydrateLastBot();
@@ -1135,6 +1685,9 @@ function applyRoute() {
   else if (parts[0] === 'servers') { state.view = 'servers'; state.botId = null; }
   else if (parts[0] === 'scores') { state.view = 'scores'; state.botId = null; }
   else if (parts[0] === 'proxies') { state.view = 'proxies'; state.botId = null; }
+  else if (parts[0] === 'automation') { state.view = 'automation'; state.botId = null; }
+  else if (parts[0] === 'scripts') { state.view = 'scripts'; state.botId = null; }
+  else if (parts[0] === 'payout') { state.view = 'payout'; state.botId = null; }
   else { state.view = 'dashboard'; state.botId = null; }
   if (state.bots.length) state.loading = false;
   if (state.view === 'bot') hydrateLastBot();
@@ -1379,7 +1932,76 @@ function handleAction(action, el) {
     if (action === 'proxy-toggle') { const on = !(state.proxy && state.proxy.enabled); return proxyPost({ enabled: on }, 'Proxy pool ' + (on ? 'on' : 'off'), on ? 'New connections route through the pool.' : 'Direct connections only from now on.'); }
     if (action === 'proxy-webshare') { const on = !(state.proxy && state.proxy.webshare && state.proxy.webshare.enabled); return proxyPost({ webshare: on }, 'Webshare ' + (on ? 'on' : 'off'), on ? 'Each bot opens its own rotating tunnel with a fresh IP.' : 'Bots fall back to the public SOCKS5 pool.'); }
     if (action === 'proxy-apply') return proxyPost({ apply: true }, 'Re-homing fleet', 'One bot every 7 seconds, so the fleet never drops at once.');
-    if (action === 'refresh') { return api('/api/state').then((d) => { state.bots = Array.isArray(d.bots) ? d.bots : []; state.stats = d.stats || {}; renderAll(); toast('ok', 'Refreshed', 'State synced.'); }).catch((e) => toast('err', 'Refresh failed', e.message)); }
+    if (action === 'refresh') { return api('/api/state').then((d) => { state.bots = Array.isArray(d.bots) ? d.bots : []; state.groups = Array.isArray(d.groups) ? d.groups : []; state.stats = d.stats || {}; renderAll(); toast('ok', 'Refreshed', 'State synced.'); }).catch((e) => toast('err', 'Refresh failed', e.message)); }
+    if (action === 'bot-tab' && el) { switchBotTab(el.getAttribute('data-tab')); return Promise.resolve(); }
+    if (action === 'quick' && id) { return sendQuick(id, el.getAttribute('data-cmd') || ''); }
+    if (action === 'automation-pick' && id) { setOpsBotId('automation', id); delete state.automationDraft[id]; patchOpsGroups(); const root = $('[data-f="ops-form-root"]'); if (root) root.innerHTML = automationFormHtml(opsBot('automation')); loadAutomation(id); return Promise.resolve(); }
+    if (action === 'scripts-pick' && id) { setOpsBotId('scripts', id); patchOpsGroups(); loadScripts(id); return Promise.resolve(); }
+    if (action === 'group-collapse' && id) { state.groupOpen[id] = state.groupOpen[id] === false; patchOpsGroups(); return Promise.resolve(); }
+    if (action === 'group-sort') { state.groupSort = state.groupSort === 'name' ? 'running' : (state.groupSort === 'running' ? 'status' : 'name'); patchOpsGroups(); return Promise.resolve(); }
+    if (action === 'automation-toggle' && id) {
+      const field = el.getAttribute('data-field');
+      const eff = automationEffective(id);
+      const value = !eff[field];
+      setDraftField(id, field, value);
+      const sw = el.closest('.switch');
+      if (sw) { sw.classList.toggle('is-on', value); sw.setAttribute('aria-checked', String(value)); const l = sw.querySelector('.switch__label'); if (l) l.textContent = value ? 'On' : 'Off'; }
+      refreshDirtyBar(id);
+      syncGuiQuickActions(id);
+      toast('info', 'Unsaved change', field + ' — press Save to apply.');
+      return Promise.resolve();
+    }
+    if (action === 'automation-save' && id) {
+      const patch = automationPatchFromDraft(id);
+      return api('/api/bots/' + id + '/automation', { method: 'POST', body: JSON.stringify({ patch: patch }) }).then((d) => {
+        if (d && d.automation) state.automation.set(id, d.automation);
+        delete state.automationDraft[id];
+        refreshDirtyBar(id);
+        patchAutomationFor(id);
+        syncGuiQuickActions(id);
+        toast('ok', 'Automation saved', findBot(id) ? findBot(id).name : id);
+      }).catch((e) => toast('err', 'Automation save failed', e.message));
+    }
+    if (action === 'automation-discard' && id) { delete state.automationDraft[id]; refreshDirtyBar(id); patchAutomationFor(id); syncGuiQuickActions(id); toast('info', 'Discarded', 'Draft changes reverted.'); return Promise.resolve(); }
+    if (action === 'script-run' && id) {
+      const sa = el.getAttribute('data-script-action') || 'reload';
+      return api('/api/bots/' + id + '/scripts/' + sa, { method: 'POST', body: JSON.stringify({}) }).then((d) => {
+        if (d && Array.isArray(d.scripts)) state.scripts.set(id, d.scripts);
+        patchScriptsFor(id);
+        toast('ok', 'Scripts ' + sa, findBot(id) ? findBot(id).name : id);
+      }).catch((e) => toast('err', 'Script ' + sa + ' failed', e.message));
+    }
+    if ((action === 'script-toggle' || action === 'script-delete') && id) {
+      const sid = el.getAttribute('data-script');
+      const sa = action === 'script-delete' ? 'delete' : (findScript(id, sid) && findScript(id, sid).enabled ? 'disable' : 'enable');
+      return api('/api/bots/' + id + '/scripts/' + sa, { method: 'POST', body: JSON.stringify({ id: sid }) }).then((d) => {
+        if (d && Array.isArray(d.scripts)) state.scripts.set(id, d.scripts);
+        patchScriptsFor(id);
+        toast('ok', 'Script ' + sa + 'd', sid);
+      }).catch((e) => toast('err', 'Script ' + sa + ' failed', e.message));
+    }
+    if (action === 'alias-reload') {
+      return api('/api/aliases', { method: 'PUT', body: JSON.stringify({ action: 'reload' }) }).then((d) => { if (d && Array.isArray(d.aliases)) state.aliases = d.aliases; patchAliases(); toast('ok', 'Aliases reloaded', 'Meta commands stay protected.'); }).catch((e) => toast('err', 'Alias reload failed', e.message));
+    }
+    if (action === 'alias-delete' && el) {
+      const alias = el.getAttribute('data-alias') || '';
+      return api('/api/aliases', { method: 'PUT', body: JSON.stringify({ action: 'delete', alias: alias }) }).then((d) => { if (d && Array.isArray(d.aliases)) state.aliases = d.aliases; patchAliases(); toast('ok', 'Alias deleted', alias); }).catch((e) => toast('err', 'Alias delete failed', e.message));
+    }
+    if (action === 'discord-link') {
+      const form = el.closest('[data-discord-form]');
+      if (!form) return Promise.resolve();
+      const botId = form.getAttribute('data-bot-id') || '';
+      const cfg = readDiscordForm(form);
+      const path = botId ? '/api/bots/' + botId + '/discord' : '/api/payout';
+      const body = botId ? { discord: cfg } : Object.assign({ action: 'link' }, cfg);
+      return api(path, { method: 'POST', body: JSON.stringify(body) }).then((d) => {
+        const saved = d && (d.discord || d.payout);
+        if (botId) { if (saved) state.discord.set(botId, saved); else loadDiscord(botId); patchDiscordFor(botId); toast('ok', 'Discord link saved', findBot(botId) ? findBot(botId).name : botId); }
+        else { if (d && d.payout) state.payout = d.payout; else loadPayout(); if (saved && state.payout) state.payout.discord = saved; patchPayout(); toast('ok', 'Discord link saved', 'Payout bridge updated.'); }
+      }).catch((e) => toast('err', 'Discord link failed', e.message));
+    }
+    if (action === 'payout-update') return submitPayoutUpdate();
+    if (action === 'payout-pay') return submitPayoutPay();
     return Promise.resolve();
   };
   return act().catch((e) => toast('err', 'Action failed', e.message));
@@ -1405,6 +2027,181 @@ async function submitBotCommand(form) {
   } catch (e) { toast('err', 'Send failed', e.message); }
 }
 
+/* ── new form submit helpers ── */
+function findScript(botId, scriptId) {
+  return (state.scripts.get(botId) || []).find((s) => s.id === scriptId) || null;
+}
+function readDiscordForm(form) {
+  const get = (name) => { const el = form.querySelector('[data-dfield="' + name + '"]'); return el ? el.value : ''; };
+  const enabledEl = form.querySelector('[data-dfield="enabled"]');
+  return {
+    // ******** echoes "keep stored", '' clears — the server understands both.
+    token: String(get('token') || '').trim(),
+    guildId: String(get('guildId') || '').trim(),
+    channelId: String(get('channelId') || '').trim(),
+    enabled: !!(enabledEl && enabledEl.checked),
+  };
+}
+function submitScriptAdd(form) {
+  const id = form.getAttribute('data-bot-id');
+  if (!id) return Promise.resolve();
+  const get = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? String(el.value || '').trim() : ''; };
+  const type = get('type') || 'interval';
+  const actionType = get('actionType') || 'chat';
+  const actionValue = get('actionValue');
+  const cooldown = Math.max(0, parseInt(get('cooldown') || '0', 10) || 0);
+  const script = { type: type, action: { type: actionType, value: actionValue }, cooldown: cooldown };
+  if (type === 'interval') script.interval = Math.max(1000, parseInt(get('interval') || '5000', 10) || 5000);
+  else script.trigger = get('trigger');
+  if (!actionValue) return toast('err', 'Script not added', 'An action value is required.'), Promise.resolve();
+  if (actionType === 'command' && !actionValue.startsWith('/')) return toast('err', 'Script not added', 'Command actions must start with /.'), Promise.resolve();
+  if (SCRIPT_GUARDED.test(actionValue)) return toast('err', 'Script not added', 'This command is protected and cannot run in a script.'), Promise.resolve();
+  return api('/api/bots/' + id + '/scripts', { method: 'POST', body: JSON.stringify({ script: script }) }).then((d) => {
+    if (d && Array.isArray(d.scripts)) state.scripts.set(id, d.scripts);
+    patchScriptsFor(id);
+    form.reset();
+    toast('ok', 'Script added', id);
+  }).catch((e) => toast('err', 'Script not added', e.message));
+}
+function submitAliasAdd(form) {
+  const get = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? String(el.value || '').trim() : ''; };
+  const alias = get('alias');
+  const text = get('text');
+  if (!alias || !text) { toast('err', 'Alias not added', 'Alias and command are both required.'); return Promise.resolve(); }
+  return api('/api/aliases', { method: 'PUT', body: JSON.stringify({ action: 'add', alias: alias, text: text }) }).then((d) => {
+    if (d && Array.isArray(d.aliases)) state.aliases = d.aliases;
+    patchAliases();
+    form.reset();
+    toast('ok', 'Alias added', alias + ' → ' + text);
+  }).catch((e) => toast('err', 'Alias not added', e.message));
+}
+function submitAutomationField(input) {
+  const form = input.closest('[data-automation-form]');
+  if (!form) return;
+  const id = form.getAttribute('data-bot-id');
+  const field = input.getAttribute('data-field');
+  if (!id || !field) return;
+  const isSwitch = input.closest('.switch') != null;
+  let value;
+  if (input.type === 'checkbox') value = input.checked;
+  else if (input.type === 'number') value = input.value === '' ? '' : Number(input.value);
+  else value = input.value;
+  setDraftField(id, field, value);
+  if (isSwitch) {
+    const sw = input.closest('.switch');
+    sw.classList.toggle('is-on', !!value);
+    sw.setAttribute('aria-checked', String(!!value));
+    const l = sw.querySelector('.switch__label');
+    if (l) l.textContent = value ? 'On' : 'Off';
+  }
+  refreshDirtyBar(id);
+  if (field === 'guiManager') syncGuiQuickActions(id);
+}
+function submitPayoutUpdate() {
+  const form = $('[data-payout-update]');
+  if (!form) return Promise.resolve();
+  const get = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? String(el.value || '').trim() : ''; };
+  const body = { action: 'update' };
+  const payer = get('payoutBotId');
+  const amount = get('payoutAmount');
+  const balance = get('balance');
+  const authMode = get('authMode');
+  if (payer !== '' || state.payout) body.payoutBotId = payer || null;
+  if (amount) body.payoutAmount = amount;
+  if (balance !== '') body.balance = Number(balance);
+  if (authMode) body.authMode = authMode;
+  return api('/api/payout', { method: 'POST', body: JSON.stringify(body) }).then((d) => {
+    if (d && d.payout) state.payout = d.payout;
+    patchPayout();
+    toast('ok', 'Payout updated', 'Settings saved.');
+  }).catch((e) => toast('err', 'Payout update failed', e.message));
+}
+async function submitPayoutPay() {
+  const form = $('[data-payout-pay]');
+  if (!form) return;
+  const get = (name) => { const el = form.querySelector('[name="' + name + '"]'); return el ? String(el.value || '').trim() : ''; };
+  const mcName = get('mcName');
+  const amount = get('amount');
+  if (!mcName) { toast('err', 'Payout not sent', 'A Minecraft username is required.'); return; }
+  const body = { action: 'pay', mcName: mcName };
+  if (amount) body.amount = amount;
+  // 200 paid · 202 queued · 409 pending-claim · 400 refused (e.g. insufficient balance)
+  const res = await api('/api/payout', { method: 'POST', body: JSON.stringify(body), raw: true });
+  const d = res.data || {};
+  if (res.status === 200 && d.paid) toast('ok', 'Payout sent', mcName + ' · ' + d.amount);
+  else if (res.status === 202) toast('info', 'Payout queued', mcName + ' · ' + (d.error === 'payer-offline' ? 'payer bot is offline' : 'sender busy — the claim will flush'));
+  else if (res.status === 409) toast('err', 'Pending claim', mcName + ' already has an active claim (' + (d.claim && d.claim.status ? d.claim.status : 'queued') + ').');
+  else if (!res.ok) toast('err', 'Payout failed', d.error || 'Request failed (' + res.status + ').');
+  else toast('ok', 'Payout', 'Done.');
+  loadPayout();
+}
+async function submitDiscordForm(form) {
+  const botId = form.getAttribute('data-bot-id') || '';
+  const cfg = readDiscordForm(form);
+  const path = botId ? '/api/bots/' + botId + '/discord' : '/api/payout';
+  const body = botId ? { discord: cfg } : Object.assign({ action: 'link' }, cfg);
+  try {
+    const d = await api(path, { method: 'POST', body: JSON.stringify(body) });
+    if (botId) { state.discord.set(botId, d && d.discord ? d.discord : cfg); patchDiscordFor(botId); toast('ok', 'Discord link saved', findBot(botId) ? findBot(botId).name : botId); }
+    else { if (d && d.payout) state.payout = d.payout; loadPayout(); toast('ok', 'Discord link saved', 'Payout bridge updated.'); }
+  } catch (e) { toast('err', 'Discord link failed', e.message); }
+}
+
+/* ── SSE delta handlers ── */
+const DISRUPTION_META = {
+  kick: { label: 'Kicked', kind: 'err' },
+  disconnect: { label: 'Disconnected', kind: 'err' },
+  death: { label: 'Died', kind: 'err' },
+  crash: { label: 'Crashed', kind: 'err' },
+};
+function onAutomationEvent(d) {
+  if (!d || !d.botId || !d.automation) return;
+  state.automation.set(d.botId, d.automation);
+  if (state.automationDraft[d.botId]) {
+    // The operator is editing; fold the server value in but keep the draft.
+    delete state.automationDraft[d.botId];
+    refreshDirtyBar(d.botId);
+  }
+  patchAutomationFor(d.botId);
+  syncGuiQuickActions(d.botId);
+}
+function onScriptEvent(d) {
+  if (!d) return;
+  if (d.botId && Array.isArray(d.scripts)) state.scripts.set(d.botId, d.scripts);
+  if (Array.isArray(d.aliases)) state.aliases = d.aliases;
+  if (d.botId) patchScriptsFor(d.botId);
+  else if (Array.isArray(d.aliases)) patchAliases();
+}
+function onPayoutEvent(d) {
+  if (!d || !d.payout) return;
+  state.payout = d.payout;
+  patchPayout();
+}
+function onDiscordEvent(d) {
+  if (!d) return;
+  if (d.botId && d.discord) {
+    state.discord.set(d.botId, d.discord);
+    patchDiscordFor(d.botId);
+  } else if (d.payout) {
+    onPayoutEvent(d);
+  }
+}
+function onDisruptionEvent(d) {
+  if (!d) return;
+  const type = String(d.type || '').toLowerCase();
+  const meta = DISRUPTION_META[type];
+  if (!meta) return;
+  const name = d.name || (d.botId && findBot(d.botId) ? findBot(d.botId).name : d.botId) || 'Bot';
+  toast(meta.kind, meta.label + ': ' + name, d.message || '');
+}
+function onGroupEvent(d) {
+  const g = d && d.group;
+  if (!g || !g.id) return;
+  const i = (state.groups || []).findIndex((x) => x.id === g.id);
+  if (i >= 0) state.groups[i] = g; else state.groups.push(g);
+  if (state.view === 'automation' || state.view === 'scripts') patchOpsGroups();
+}
+
 /* ── add bot modal ── */
 function openConfirm(title, body, label, onSubmit) {
   const root = $('#modal-root'); if (!root) return;
@@ -1422,6 +2219,7 @@ function openConfirm(title, body, label, onSubmit) {
 async function afterRemoval(msg) {
   const d = await api('/api/state');
   state.bots = Array.isArray(d.bots) ? d.bots : [];
+  state.groups = Array.isArray(d.groups) ? d.groups : [];
   state.stats = d.stats || {};
   if (state.view === 'bot' && state.botId && !findBot(state.botId)) {
     state.botId = null;
@@ -1490,6 +2288,7 @@ async function submitFleetSetup(form) {
     toast('ok', 'Fleet imported', d.created + ' bot' + (d.created === 1 ? '' : 's') + ' · one IP each, joining staggered.');
     const st = await api('/api/state');
     state.bots = Array.isArray(st.bots) ? st.bots : [];
+    state.groups = Array.isArray(st.groups) ? st.groups : [];
     state.stats = st.stats || {};
     state.proxy = null;
     renderAll();
@@ -1549,6 +2348,7 @@ async function submitAddBot(form) {
     toast('ok', 'Bot added', cfg.name + ' is connecting…');
     const d = await api('/api/state');
     state.bots = Array.isArray(d.bots) ? d.bots : [];
+    state.groups = Array.isArray(d.groups) ? d.groups : [];
     state.stats = d.stats || {};
     renderAll();
   } catch (e) { if (err) { err.textContent = e.message; err.removeAttribute('hidden'); } }
@@ -1602,6 +2402,11 @@ function init() {
     if (state.view === 'dashboard') updateGrid();
   });
 
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t && t.closest && t.closest('[data-automation-form]')) { submitAutomationField(t); return; }
+  });
+
   document.addEventListener('click', (e) => {
     const t = e.target; if (!t || !t.closest) return;
     if (t.closest('[data-close]')) { e.preventDefault(); closeModal(); return; }
@@ -1619,6 +2424,7 @@ function init() {
 
   document.addEventListener('change', (e) => {
     const t = e.target;
+    if (t && t.closest && t.closest('[data-automation-form]')) { submitAutomationField(t); return; }
     if (!t || t.id !== 'px-max') return;
     const v = Math.max(1, Math.min(50, parseInt(t.value, 10) || 5));
     t.value = v;
@@ -1633,6 +2439,11 @@ function init() {
     else if (e.target.id === 'add-bot-form') { e.preventDefault(); submitAddBot(e.target); }
     else if (e.target.id === 'fleet-form') { e.preventDefault(); submitFleetSetup(e.target); }
     else if (e.target.id === 'confirm-form') { e.preventDefault(); const fn = state._confirmSubmit; state._confirmSubmit = null; closeModal(); if (fn) fn().catch((err) => toast('err', 'Remove failed', err.message)); }
+    else if (e.target.matches('[data-script-add]')) { e.preventDefault(); submitScriptAdd(e.target); }
+    else if (e.target.matches('[data-alias-add]')) { e.preventDefault(); submitAliasAdd(e.target); }
+    else if (e.target.matches('[data-discord-form]')) { e.preventDefault(); submitDiscordForm(e.target); }
+    else if (e.target.matches('[data-payout-update]')) { e.preventDefault(); submitPayoutUpdate(); }
+    else if (e.target.matches('[data-payout-pay]')) { e.preventDefault(); submitPayoutPay(); }
   });
 
   document.addEventListener('error', (e) => {
