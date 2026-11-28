@@ -197,6 +197,33 @@ test('start finds or creates banana-<username> when channelId is absent', async 
   assert.equal(second.channelId, 'created-1');
 });
 
+test('a disabled or blank restart stops the previous instance before the gate', async (t) => {
+  const channel = fakeChannel('disc-1');
+  const client = fakeClient({ channel });
+  const bridge = makeBridge(t);
+  const bot = fakeBot();
+
+  assert.equal(await bridge.start(client, bot, cfgFor()), true);
+  const listener = (client.listeners.get('messageCreate') || [])[0];
+  assert.equal((client.listeners.get('messageCreate') || []).length, 1);
+  assert.notEqual(bridge._timer, null);
+
+  assert.equal(await bridge.start(client, bot, cfgFor({ enabled: false, token: '' })), false);
+  assert.equal((client.listeners.get('messageCreate') || []).length, 0);
+  assert.equal(bridge._timer, null);
+  assert.equal(bridge._started, false);
+
+  const message = fakeMessage({ content: 'hello' });
+  await bridge.onMessage(message);
+  assert.deepEqual(bot.sent, [], 'the public path no longer relays');
+  assert.deepEqual(message.reacts, [], 'no reaction is attempted after stop');
+
+  // Even a stale captured listener reference must not relay a message.
+  if (listener) listener(message);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(bot.sent, []);
+});
+
 // ── Queue and flush ─────────────────────────────────────────────────────────
 
 test('queueLine strips colours, drops noise, batches and flushes once', async (t) => {

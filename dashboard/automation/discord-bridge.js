@@ -133,12 +133,13 @@ class BotDiscordBridge {
    * or `enabled` is not exactly true.
    */
   async start(client, bot, cfg = {}) {
+    // Stop a live instance before any config gate: a disabled/blank restart must
+    // leave no listener or timer behind and must not keep relaying.
+    if (this._started) this.stop();
     if (!client || typeof client.on !== 'function') return false;
     if (!bot || typeof bot !== 'object') return false;
     const token = cfg && typeof cfg.token === 'string' ? cfg.token.trim() : '';
     if (!token || cfg.enabled !== true) return false;
-
-    if (this._started) this.stop();
 
     this._client = client;
     this._bot = bot;
