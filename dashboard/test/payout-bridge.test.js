@@ -182,6 +182,12 @@ function startBridge(store, sendPay, options) {
   return { bridge, client };
 }
 
+function assertQueuedGuidance(content) {
+  assert.match(content, /stays queued/i);
+  assert.match(content, /when the payout bot is available/i);
+  assert.match(content, /do not submit another claim/i);
+}
+
 // ── start / stop ────────────────────────────────────────────────────────────
 
 test('start attaches one interactionCreate listener and stop removes it', () => {
@@ -372,7 +378,7 @@ test('modal submit keeps the claim queued when sendPay returns false', async () 
   assert.equal(store.claims.length, 1);
   assert.equal(store.claims[0].status, 'queued');
   assert.equal(store.claims[0].lastError, 'send-failed');
-  assert.match(interaction.edits[0].content, /try again/i);
+  assertQueuedGuidance(interaction.edits[0].content);
 });
 
 test('modal submit keeps the claim queued when sendPay throws', async () => {
@@ -384,7 +390,7 @@ test('modal submit keeps the claim queued when sendPay throws', async () => {
 
   assert.equal(store.claims[0].status, 'queued');
   assert.equal(store.claims[0].lastError, 'offline');
-  assert.match(interaction.edits[0].content, /try again/i);
+  assertQueuedGuidance(interaction.edits[0].content);
 });
 
 test('modal submit with no designated payer queues without sending', async () => {
@@ -397,7 +403,7 @@ test('modal submit with no designated payer queues without sending', async () =>
 
   assert.equal(calls, 0);
   assert.equal(store.claims[0].status, 'queued');
-  assert.match(interaction.edits[0].content, /try again/i);
+  assertQueuedGuidance(interaction.edits[0].content);
 });
 
 test('modal submit never reverts a failed claim and reports an active duplicate', async () => {

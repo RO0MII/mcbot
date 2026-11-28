@@ -555,7 +555,8 @@ class PayoutBridge {
     return this._editClaimReply(
       interaction,
       `${E.warning} The Minecraft payout bot could not send your payout right now. ` +
-      'Your claim is queued — please try again in a moment.',
+      'Your claim stays queued and will be sent when the payout bot is available. ' +
+      'Do not submit another claim.',
     );
   }
 
