@@ -24,3 +24,8 @@ test('UI declares deploy fields, grouped rendering and disruption toasts', () =>
   for (const e of ['kick', 'disconnect', 'death', 'crash']) assert.match(app, new RegExp(e));
   for (const t of ['automation', 'script', 'payout', 'disruption']) assert.match(app, new RegExp(`'${t}'|"${t}"`));
 });
+
+test('UI renders payout after load and uses CSP-safe forms', () => {
+  assert.doesNotMatch(app, /onsubmit=/);
+  assert.match(app, /function patchPayout\(\)[\s\S]*?payoutBodyHtml\(state\.payout\)/);
+});

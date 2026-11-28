@@ -208,7 +208,7 @@ function automationFormHtml(bot) {
   const textField = (field, label, value, hint) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><input type="text" data-field="' + field + '" value="' + esc(value == null ? '' : value) + '"' + (hint ? ' placeholder="' + esc(hint) + '"' : '') + ' /></label>';
   const numField = (field, label, value, opts) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><input type="number" data-field="' + field + '" value="' + esc(value == null ? '' : value) + '"' + (opts || '') + ' /></label>';
   const selectField = (field, label, options, value) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><select data-field="' + field + '">' + options.map((o) => '<option value="' + esc(o) + '"' + (o === value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select></label>';
-  return '<form class="ops-form automation-form" data-automation-form data-bot-id="' + esc(id) + '" autocomplete="off" onsubmit="return false">'
+  return '<form class="ops-form automation-form" data-automation-form data-bot-id="' + esc(id) + '" autocomplete="off">'
     + '<div class="ops-form__head"><div><h3>' + esc(bot.name) + '</h3><p>' + esc(serverLabel(bot)) + ' · automation is off by default.</p></div>'
     + '<span class="pill ' + (isRunning(bot) ? 'pill--online' : 'pill--offline') + '"><i></i>' + (isRunning(bot) ? 'running' : 'stopped') + '</span></div>'
     + '<div class="ops-switches">' + sw + '</div>'
@@ -1398,7 +1398,7 @@ function loadDiscord(id) {
 }
 function discordFormHtml(id, cfg, global) {
   const token = cfg && cfg.token ? cfg.token : '';
-  return '<form class="ops-form discord-form" data-discord-form data-bot-id="' + esc(id) + '" autocomplete="off" onsubmit="return false">'
+  return '<form class="ops-form discord-form" data-discord-form data-bot-id="' + esc(id) + '" autocomplete="off">'
     + '<div class="ops-form__head"><div><h3>' + (global ? 'Payout Discord bridge' : 'Discord bridge') + '</h3><p>' + (global ? 'Relays payout confirmations to your channel.' : 'Mirrors ' + esc(id ? 'this bot' : '') + ' chat to a Discord channel.') + '</p></div>'
     + '<span class="pill ' + (cfg && cfg.enabled ? 'pill--online' : 'pill--offline') + '"><i></i>' + (cfg && cfg.enabled ? 'enabled' : 'off') + '</span></div>'
     + '<div class="ops-form__grid">'
@@ -1442,7 +1442,7 @@ function scriptsManagerHtml(bot) {
     + '<div class="srows" data-f="script-rows">'
     + (loaded && list.length ? list.map((s) => scriptRowHtml(s, bot)).join('') : '<div class="group__empty">' + (loaded ? 'No scripts on this bot yet.' : 'Loading scripts…') + '</div>')
     + '</div>'
-    + '<form class="ops-form script-add-form" data-script-add data-bot-id="' + esc(bot.id) + '" autocomplete="off" onsubmit="return false">'
+    + '<form class="ops-form script-add-form" data-script-add data-bot-id="' + esc(bot.id) + '" autocomplete="off">'
     + '<h4>Add a script</h4>'
     + '<div class="ops-form__grid">'
     + '<label class="afield"><span class="afield__label">Type</span><select name="type"><option value="interval">interval</option><option value="message-trigger">message-trigger</option></select></label>'
@@ -1466,7 +1466,7 @@ function aliasesManagerHtml() {
       ? list.map((a) => '<div class="srow" data-alias="' + esc(a.shortcut) + '"><span class="srow__type">alias</span><span class="srow__main"><b>' + esc(a.shortcut) + '</b><em>→ ' + esc(a.command) + '</em></span><span class="srow__btns"><button class="icon-btn icon-btn--danger" type="button" data-action="alias-delete" data-alias="' + esc(a.shortcut) + '" title="Delete alias" aria-label="Delete alias">' + icon('trash') + '</button></span></div>').join('')
       : '<div class="group__empty">' + (Array.isArray(list) ? 'No global aliases yet.' : 'Loading aliases…') + '</div>')
     + '</div>'
-    + '<form class="ops-form alias-add-form" data-alias-add autocomplete="off" onsubmit="return false">'
+    + '<form class="ops-form alias-add-form" data-alias-add autocomplete="off">'
     + '<h4>Add a global alias</h4>'
     + '<div class="ops-form__grid">'
     + '<label class="afield"><span class="afield__label">Alias</span><input type="text" name="alias" placeholder="!sellall" /></label>'
@@ -1506,7 +1506,7 @@ function payoutBodyHtml(p) {
       + '<section class="panel"><div class="panel__head"><div><div class="panel__title">' + icon('list') + '<h3>Claims</h3></div><p class="panel__sub">Queued, paying, paid and failed claims.</p></div></div>'
       + '<div data-f="payout-claims">' + claimsTableHtml(p) + '</div></section>'
       + '<section class="panel payout-forms"><div class="panel__head"><div><div class="panel__title">' + icon('crown') + '<h3>Update & pay</h3></div></div></div>'
-      + '<form class="ops-form" data-payout-update autocomplete="off" onsubmit="return false">'
+      + '<form class="ops-form" data-payout-update autocomplete="off">'
       + '<h4>Update payout settings</h4>'
       + '<div class="ops-form__grid">'
       + '<label class="afield"><span class="afield__label">Payer bot</span><select name="payoutBotId">'
@@ -1521,7 +1521,7 @@ function payoutBodyHtml(p) {
       + '</div>'
       + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="payout-update">' + icon('check') + '<span>Save payout settings</span></button></div>'
       + '</form>'
-      + '<form class="ops-form" data-payout-pay autocomplete="off" onsubmit="return false">'
+      + '<form class="ops-form" data-payout-pay autocomplete="off">'
       + '<h4>Pay a player</h4>'
       + '<div class="ops-form__grid">'
       + '<label class="afield"><span class="afield__label">Minecraft username</span><input type="text" name="mcName" maxlength="32" placeholder="Steve" required /></label>'
@@ -1586,7 +1586,13 @@ function patchPayout() {
   const root = $('#payout-root');
   if (!root || state.view !== 'payout' || !state.payout) return;
   const summary = root.querySelector('[data-f="payout-summary"]');
-  if (summary) summary.outerHTML = payoutSummaryHtml(state.payout);
+  if (!summary) {
+    // First successful load replaces the loading placeholder; no form inputs
+    // exist yet, so a full body render cannot discard operator input.
+    root.innerHTML = payoutBodyHtml(state.payout);
+    return;
+  }
+  summary.outerHTML = payoutSummaryHtml(state.payout);
   const claims = root.querySelector('[data-f="payout-claims"]');
   if (claims) claims.innerHTML = claimsTableHtml(state.payout);
 }
