@@ -93,6 +93,22 @@ test('three short sessions retire the route', () => {
   }
 });
 
+test('deliberate panel restarts do not burn a good route', () => {
+  const restore = withCleanPool();
+  try {
+    seed('restart.test:1', { bestUptimeMs: 2 * HOUR, totalUptimeMs: 3 * HOUR, shortSessions: 0 });
+    for (let i = 0; i < 4; i++) {
+      proxyPool.reportSession({ ip: 'restart.test', port: 1 }, 60 * 1000, 'Restarting…');
+    }
+    const p = proxyPool.alive.get('restart.test:1');
+    assert.equal(p.shortSessions, 0);
+    assert.equal(p.retired, false);
+    assert.ok(!(p.quarantineUntil > Date.now()));
+  } finally {
+    restore();
+  }
+});
+
 test('pick prefers good over trial', () => {
   const restore = withCleanPool();
   try {

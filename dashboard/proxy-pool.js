@@ -1005,7 +1005,14 @@ class ProxyPool {
     const key = (proxy.ip || proxy.host) + ':' + proxy.port;
     const p = this.alive.get(key);
     if (!p) return null;
+    // A panel restart or fleet stop ends a healthy session on purpose. Keep
+    // the uptime credit but do not mark the route as a short drop — mass
+    // restarts used to quarantine hundreds of otherwise good proxies.
+    const deliberate = /stopp?ed|restart|removed|shutdown|fleet offline|manual/i
+      .test(String(reason || ''));
+    const shortBefore = Number(p.shortSessions) || 0;
     recordSession(p, durationMs);
+    if (deliberate) p.shortSessions = shortBefore;
     if (p.shortSessions === 2) {
       p.quarantineUntil = Date.now() + 10 * 60 * 1000;
       this.log(`proxy health: ${key} cooled down after two short sessions`);

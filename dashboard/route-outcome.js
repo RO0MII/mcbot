@@ -47,22 +47,28 @@ function classifyDisconnect(s) {
     (Number(s.rateLimitedUntil) > now) ||
     transientKick
   );
-  const handshakeFailed = !!(proxy && !connectedAt && ghostWait === 0 && !handshakeProtected);
+  // The server can ban the proxy's egress IP ("suspected invasion",
+  // "banishment time"). A kick packet was seen, so the generic rules above
+  // would protect the route and leave the bot offline for the whole timer.
+  // The only recovery is a different address, so force a route rotation.
+  const ipBlocked = !!s.rotateRoute;
+  const handshakeFailed = !!(proxy && !connectedAt && ghostWait === 0 && !handshakeProtected && !ipBlocked);
 
   const silentDrop = !!(
     proxy && s.wanted !== false && connectedAt && !handshakeFailed &&
-    !transientKick && !sessionProtected && ghostWait === 0
+    !transientKick && !sessionProtected && ghostWait === 0 && !ipBlocked
   );
 
-  const routeFailed = handshakeFailed || silentDrop;
+  const routeFailed = handshakeFailed || silentDrop || ipBlocked;
   let severity = null;
-  if (handshakeFailed) severity = 'cooldown';
+  if (ipBlocked) severity = 'rotate';
+  else if (handshakeFailed) severity = 'cooldown';
   // A silent drop after the bot was already playing means the route died
   // mid-session — exactly the 4–6 minute disconnect pattern. Do not let that
   // address back into rotation after a short cooldown.
   else if (silentDrop) severity = 'retire';
 
-  return { handshakeFailed, transientKick, silentDrop, routeFailed, severity, ghostWait, transientWait };
+  return { handshakeFailed, transientKick, silentDrop, ipBlocked, routeFailed, severity, ghostWait, transientWait };
 }
 
 module.exports = { classifyDisconnect, isTransientKick };

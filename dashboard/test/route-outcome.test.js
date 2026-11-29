@@ -112,6 +112,21 @@ test('a server rate limit during the handshake is not charged to the proxy route
   assert.equal(result.severity, null);
 });
 
+test('a server-side egress-IP block rotates the route even though a kick was seen', () => {
+  const result = classifyDisconnect({
+    proxy,
+    wanted: true,
+    connectedAt: 0,
+    sawKick: true,
+    lastKick: 'Your address has been blocked by suspected invasion. Remaining banishment time: 11m 9s',
+    rotateRoute: true,
+    now: 2000,
+  });
+  assert.equal(result.ipBlocked, true);
+  assert.equal(result.routeFailed, true);
+  assert.equal(result.severity, 'rotate');
+});
+
 test('a stale kick message from a previous session cannot shield a dead handshake route', () => {
   const result = classifyDisconnect({
     proxy,

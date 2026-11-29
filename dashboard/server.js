@@ -66,6 +66,7 @@ const proxyPool = require('./proxy-pool');
 const { classifyDisconnect, isTransientKick } = require('./route-outcome');
 const { parseBanDuration } = require('./ban-duration');
 const banKillSwitch = require('./ban-killswitch');
+const { parseIpBlock } = require('./route-kick');
 const { runArenaWalk } = require('./arena-walker');
 const { chooseAfkAction } = require('./afk-decision');
 const { routeRetryDelay } = require('./reconnect-delay');
@@ -477,6 +478,8 @@ class ManagedBot {
     this._permanentBan = false;
     this._pauseLogged = false;
     this._proxyTries = 0;
+    this._rotateRoute = false;
+    this._socketResets = 0;
     this._gateTimer = null;
     this.loggedIn = false;
     this.loginAttempts = 0;
@@ -1222,6 +1225,8 @@ class ManagedBot {
     if (this._gateTimer) { clearTimeout(this._gateTimer); this._gateTimer = null; }
     this._retries = 0;
     this._proxyTries = 0;
+    this._rotateRoute = false;
+    this._socketResets = 0;
     this._rateLimitedUntil = 0;
     this.wanted = false;
     this._clearTimers();
@@ -1462,6 +1467,7 @@ class ManagedBot {
       this.nextRetryAt = null;
       this._retries = 0;
       this._proxyTries = 0;
+      this._socketResets = 0;
       this._throttleHits = 0;
       this._rateLimitedUntil = 0;
       this._bannedUntil = 0;
@@ -1572,7 +1578,18 @@ class ManagedBot {
     bot.on('kicked', (reason) => {
       if (!live()) return;
       const r = (chatText(reason) || stripColor(String(reason || ''))).slice(0, 600);
-      if (/banned/i.test(r)) {
+      // The server can ban the proxy's IP ("suspected invasion", "banishment
+      // time"). That is neither a player ban nor a dead connection: the bot
+      // must leave that address immediately instead of waiting out the timer
+      // on the same route. This must never trip the fleet-wide ban switch.
+      const ipBlock = parseIpBlock(r);
+      if (ipBlock) {
+        this._rotateRoute = true;
+        this._retries = 0;
+        connectGate.block(5000);
+        this.addLog('warn', `Server blocked this proxy IP${ipBlock.ms ? ` for ${Math.ceil(ipBlock.ms / 60000)} min` : ''} — rotating to a fresh route.`);
+      }
+      if (!ipBlock && /banned/i.test(r)) {
         const ban = parseBanDuration(r, now());
         // A chat/console line about another player is not this bot's ban.
         const someoneElse = ban.owner
@@ -1616,7 +1633,8 @@ class ManagedBot {
       // fresh IP just gets "already online" again and burns good routes.
       if (/already online/i.test(r)) this._ghostSessionUntil = now() + 45000;
       let label = transient ? 'Rejoining after server error…' : 'Kicked — reconnecting';
-      if (/verification failed|verify/i.test(r)) label = 'Server verification failed';
+      if (ipBlock) label = 'Proxy IP blocked — rotating route';
+      else if (/verification failed|verify/i.test(r)) label = 'Server verification failed';
       else if (/blocked from entering/i.test(r)) label = 'Temporarily blocked by server';
       else if (/banned/i.test(r)) label = 'Banned by server';
       else if (/slow down|too quickly|throttl/i.test(r)) label = 'Server rate-limited joins';
@@ -1639,7 +1657,18 @@ class ManagedBot {
         // A mid-session socket reset means this route died while the bot was
         // already online. Treat it like the backend internal-error kick: retire
         // the pin and re-home instead of reconnecting to the same bad IP.
-        if (this.connectedAt) this._transientKickUntil = now() + 30000;
+        if (this.connectedAt) {
+          this._socketResets = (this._socketResets || 0) + 1;
+          if (this._socketResets >= 2) {
+            // Two live sessions died on this address. It is a dead route, not
+            // a one-off Velocity hiccup: release the pin so the fast retry
+            // picks a different proxy instead of looping on the same IP.
+            this._rotateRoute = true;
+            this._retries = 0;
+          } else {
+            this._transientKickUntil = now() + 30000;
+          }
+        }
       } else {
         this.addLog('err', `Error: ${msg}`);
         broadcastDisruption(this, 'crash', msg);
@@ -1667,6 +1696,10 @@ class ManagedBot {
       if (this.proxy && sessionSec > 0) {
         proxyPool.reportSession(this.proxy, sessionSec * 1000, endReason);
       }
+      // A rotation is owned by the session that requested it. Clear it here
+      // so a later stale `end` cannot rotate a healthy reconnect as well.
+      const rotateRoute = !!this._rotateRoute;
+      this._rotateRoute = false;
       const outcome = classifyDisconnect({
         proxy: this.proxy,
         wanted: this.wanted,
@@ -1678,15 +1711,20 @@ class ManagedBot {
         rateLimitedUntil: this._rateLimitedUntil,
         transientKickUntil: this._transientKickUntil,
         ghostSessionUntil: this._ghostSessionUntil,
+        rotateRoute,
         now: now(),
       });
       const { handshakeFailed, silentDrop, routeFailed, severity, ghostWait, transientWait } = outcome;
       this._transientKickUntil = 0;
       if (routeFailed && this.proxy) {
-        // A failed handshake cools the route but keeps a proven IP reserved
-        // for its owner. A confirmed live-session drop gets an escalating
-        // cooldown and is only retired after repeated failures.
-        if (severity === 'cooldown') proxyPool.handleHandshakeFailure(this.id, this.proxy);
+        // A server-side IP block or two dead live sessions must release the
+        // pin unconditionally — even a "proven" route is useless once its
+        // address is blocked. A plain failed handshake only cools the route
+        // while keeping a proven IP reserved for its owner.
+        if (severity === 'rotate') {
+          proxyPool.reportFailure(this.proxy);
+          proxyPool.release(this.id);
+        } else if (severity === 'cooldown') proxyPool.handleHandshakeFailure(this.id, this.proxy);
         else {
           proxyPool.reportGameFailure(this.proxy);
           proxyPool.release(this.id);
@@ -1748,12 +1786,17 @@ class ManagedBot {
       }
       this._proxyTries = 0;
       this.setStatus('reconnecting', 'Disconnected');
+      if (severity === 'rotate') this._retries = 0;
       this._retries = (this._retries || 0) + 1;
       // Kick reasons are read from the tunnel itself — never retry direct,
       // even when a proxy closes before the server's reason packet arrives.
       this._sawKick = false;
       let delay;
-      if (this._bannedUntil && now() < this._bannedUntil) {
+      if (severity === 'rotate') {
+        // The new IP is already free; a long sleep here is what leaves bots
+        // offline for minutes after an egress-IP block or a dead route.
+        delay = 1200 + Math.floor(Math.random() * 1800);
+      } else if (this._bannedUntil && now() < this._bannedUntil) {
         delay = (this._bannedUntil - now()) + Math.floor(Math.random() * 120000);
       } else if (this._rateLimitedUntil && now() < this._rateLimitedUntil) {
         // Politely wait out the limiter instead of feeding it.
