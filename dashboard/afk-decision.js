@@ -25,10 +25,11 @@ function chooseAfkAction(s) {
   const vertical = home ? Math.abs(pos.y - home.y) : Infinity;
   if (flat <= 3 && vertical <= 2) return 'stay';
 
-  // Only a spot the user placed through /tpa must wait for RO0MII's "onna"
-  // command. Reconnect never sends /tpa by itself; legacy spots learned from
-  // the arena walk still use /afk.
-  if (pos.y > 10 && s.placed && savedSpotNeedsTpa(home, pos, true)) return 'restore';
+  // Every saved spot must come back exactly where it was. /afk teleports to
+  // a fresh random arena point — that loses the player's place and can put it
+  // on a different subserver. Reconnect never sends /tpa by itself: it waits
+  // for RO0MII's "onna" trigger and restores the saved coordinates.
+  if (pos.y > 10 && savedSpotNeedsTpa(home, pos, s.placed)) return 'restore';
 
   return 'afk';
 }

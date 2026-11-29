@@ -62,7 +62,7 @@ test('waits for the onna trigger instead of auto-sending /tpa for a placed spot'
   }), 'restore');
 });
 
-test('sends /afk for a legacy spot after login', () => {
+test('a saved spot far from the lobby waits for onna instead of sending /afk', () => {
   assert.equal(chooseAfkAction({
     wanted: true,
     autoLogin: true,
@@ -72,8 +72,8 @@ test('sends /afk for a legacy spot after login', () => {
     autoAfkSent: false,
     home: { x: 1.2, y: 73, z: 1.7 },
     placed: false,
-    pos: { x: 40, y: 73, z: 20 },
-  }), 'afk');
+    pos: lobby,
+  }), 'restore');
 });
 
 test('does nothing once this session already started its AFK sequence', () => {
