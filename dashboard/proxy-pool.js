@@ -590,6 +590,10 @@ class ProxyPool {
     if (this.webshareActive() && !force) return this.status();
     if (!this.target.host) return this.status();
     if (!force && Date.now() - this.lastRefresh < 60000) return this.status();
+    // Retired records used to occupy the cap forever, so discovery reported
+    // hundreds of "alive" endpoints but could not add a single usable route.
+    // Drop dead pins before fetching a fresh list.
+    this._evictRetired();
     this.refreshing = true;
     const t0 = Date.now();
     try {
@@ -782,6 +786,21 @@ class ProxyPool {
     return this.status();
   }
 
+  /** Retired routes are dead weight. Keep a pinned one until its owner
+   *  reconnects, but drop the rest so the pool cap can hold fresh endpoints. */
+  _evictRetired() {
+    const assigned = new Set(this.assignments.values());
+    let removed = 0;
+    this.alive.forEach((p, key) => {
+      if (p.retired && !assigned.has(key)) {
+        this.alive.delete(key);
+        removed++;
+      }
+    });
+    if (removed) this._save();
+    return removed;
+  }
+
   _upsert(p, isNew) {
     const key = p.host + ':' + p.port;
     const cur = this.alive.get(key);
@@ -790,6 +809,15 @@ class ProxyPool {
       cur.okAt = p.okAt || Date.now();
       // Do not reset fails/failStreak here: discovery and cache revalidation
       // only prove the endpoint answers, not that a bot can play through it.
+      // A fresh discovery probe is new evidence that a retired endpoint is
+      // alive again, so let it back into rotation instead of burning the cap.
+      if (isNew) {
+        cur.retired = false;
+        cur.probeFails = 0;
+        cur.probeFailStreak = 0;
+        cur.lastProbeFail = 0;
+        cur.lastReason = '';
+      }
       cur.checked = true;
       if (p.protocol) cur.protocol = p.protocol;
       if (p.region) cur.region = p.region;
