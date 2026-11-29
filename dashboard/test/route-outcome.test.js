@@ -112,6 +112,27 @@ test('a server rate limit during the handshake is not charged to the proxy route
   assert.equal(result.severity, null);
 });
 
+test('a server restart or backend routing error keeps the route and rejoins shortly', () => {
+  for (const reason of [
+    'Server Restarting.',
+    "-- HungryBirds -- (Connection Error) Couldn't reach the server. Please try again. [Routing to: New York, US]",
+  ]) {
+    assert.equal(isTransientKick(reason), true, reason);
+    const result = classifyDisconnect({
+      proxy,
+      wanted: true,
+      connectedAt: 1000,
+      sawKick: true,
+      lastKick: reason,
+      transientKickUntil: 32000,
+      now: 2000,
+    });
+    assert.equal(result.transientKick, true, reason);
+    assert.equal(result.routeFailed, false, reason);
+    assert.equal(result.transientWait, 30000, reason);
+  }
+});
+
 test('a server-side egress-IP block rotates the route even though a kick was seen', () => {
   const result = classifyDisconnect({
     proxy,

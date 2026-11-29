@@ -12,7 +12,7 @@
 // between backend nodes ("internal error occurred in your connection" vs
 // "unable to connect to auth"), but both mean "try the same route again in a
 // few seconds" — not "this proxy is dead, burn it and pick an untested one".
-const TRANSIENT_KICK = /internal error occurred in your connection|disconnect\.timeout|unable to connect to auth|internal (?:server|authentication) (?:connection )?error|authentication server (?:error|unavailable)/i;
+const TRANSIENT_KICK = /internal error occurred in your connection|disconnect\.timeout|unable to connect to auth|internal (?:server|authentication) (?:connection )?error|authentication server (?:error|unavailable)|server (?:is )?(?:restarting|rebooting|shutting down)|couldn'?t reach the server|could not reach the server|connection error[^\n]*please try again/i;
 
 function isTransientKick(reason) {
   return TRANSIENT_KICK.test(String(reason || ''));
