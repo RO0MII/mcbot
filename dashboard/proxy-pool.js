@@ -256,6 +256,7 @@ class ProxyPool {
     this.static = [];             // curated proxies from data/proxies.json (both protocols)
     this.alive = new Map();       // key -> { key, host, port, latency, okAt, fails, source }
     this.assignments = new Map(); // botId -> key
+    this.inFlight = new Map();    // botId -> Map(egress IP -> key) while a dial races
     this.names = new Map();       // botId -> bot name (display only)
     this._botIds = null;          // live bot ids, supplied by the server
     this.webshare = {             // rotating HTTP CONNECT provider (local config)
@@ -718,6 +719,7 @@ class ProxyPool {
     }
     p.fails = 0;
     p.failStreak = 0;
+    p.handshakeFailures = 0;
     p.probeFails = 0;
     p.probeFailStreak = 0;
     p.lastFail = 0;
@@ -871,7 +873,9 @@ class ProxyPool {
 
   /* ── assignment ── */
   /** Pin usage counted by real IP, not by host:port — two ports on one box
-   *  still mean one egress address. */
+   *  still mean one egress address. Routes being raced by another bot count
+   *  as used too: otherwise every bot races the same best IP and Velocity
+   *  rate-limits the shared address while the pool sits on unused routes. */
   _ipCounts(exceptBotId) {
     const counts = new Map();
     this.assignments.forEach((key, botId) => {
@@ -882,7 +886,42 @@ class ProxyPool {
       const bucket = virtual ? key : p.host;
       counts.set(bucket, (counts.get(bucket) || 0) + 1);
     });
+    if (this.inFlight) {
+      this.inFlight.forEach((hosts, botId) => {
+        if (botId === exceptBotId) return;
+        hosts.forEach((key, host) => {
+          counts.set(host, (counts.get(host) || 0) + 1);
+        });
+      });
+    }
     return counts;
+  }
+
+  /** Hold a distinct egress IP for every candidate in one bot's dial race.
+   *  Reservations are short-lived; the winner is pinned by hold() and the
+   *  losers must be released as soon as the race settles. */
+  reserveRace(botId, candidates) {
+    if (!botId || !Array.isArray(candidates) || !candidates.length) return [];
+    this.releaseRace(botId);
+    const cap = Math.max(1, Number(this.opts.maxPerIp) || 1);
+    const used = this._ipCounts(botId);
+    const reserved = new Map();
+    const out = [];
+    for (const px of candidates) {
+      const host = px && (px.ip || px.host);
+      if (!host) continue;
+      const count = used.get(host) || 0;
+      if (count >= cap) continue;
+      used.set(host, count + 1);
+      reserved.set(host, px.key || `${host}:${px.port}`);
+      out.push(px);
+    }
+    if (out.length) this.inFlight.set(botId, reserved);
+    return out;
+  }
+
+  releaseRace(botId) {
+    if (this.inFlight && botId) this.inFlight.delete(botId);
   }
 
   /** Sticky proxy for a bot, or null when the pool is empty/disabled. */
@@ -1111,12 +1150,23 @@ class ProxyPool {
       || (Number(p.bestUptimeMs) || 0) >= 10 * 60 * 1000;
   }
 
-  /** Called when a bot never reached spawn. Report the failure, but keep the
-   *  pin on a proven route so no other bot can steal that address. */
+  /** Called when a bot never reached spawn. One Velocity hiccup must not take
+   *  a proven route away, but repeated handshakes that die at 0s mean this
+   *  address cannot carry the bot right now: rotate after three instead of
+   *  pinning the same dead route through another four-minute cooldown. */
   handleHandshakeFailure(botId, proxy) {
-    const proven = this.isProvenRoute(proxy);
+    const key = proxy && ((proxy.ip || proxy.host) + ':' + proxy.port);
+    const p = key && this.alive.get(key);
+    if (p) p.handshakeFailures = (Number(p.handshakeFailures) || 0) + 1;
+    const failures = p ? Number(p.handshakeFailures) || 0 : 0;
+    // Judge the pin by its session history, not by the quarantine this very
+    // failure just applied. Otherwise one hiccup quarantines the route and the
+    // next check calls it unproven, dropping a long-lived pin immediately.
+    const tier = p ? uptimeTier(p) : 'unknown';
+    const proven = !!(p && !p.retired &&
+      (tier === 'good' || tier === 'trial' || (Number(p.bestUptimeMs) || 0) >= 10 * 60 * 1000));
     this.reportFailure(proxy);
-    if (!proven) this.release(botId);
+    if (!proven || failures >= 3) this.release(botId);
     return proven;
   }
 

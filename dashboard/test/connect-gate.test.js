@@ -38,3 +38,26 @@ test('bots waking from the same block still get staggered on one IP', () => {
   assert.equal(connectGate.take('1.1.1.1', 6000), 0);
   assert.ok(connectGate.take('1.1.1.1', 6000) >= connectGate.IP_GAP_MS);
 });
+
+test('a server rate limit on one proxy IP does not park every bot', () => {
+  connectGate.reset();
+  connectGate.blockIp('1.1.1.1', 5000, 1000);
+  assert.equal(connectGate.waitFor('1.1.1.1', 1000), 5000);
+  assert.equal(connectGate.waitFor('2.2.2.2', 1000), 0);
+  assert.equal(connectGate.take('2.2.2.2', 1000), 0);
+});
+
+test('clearing an IP block lets that route reconnect', () => {
+  connectGate.reset();
+  connectGate.blockIp('1.1.1.1', 5000, 1000);
+  connectGate.clearIpBlock('1.1.1.1');
+  assert.equal(connectGate.waitFor('1.1.1.1', 1000), 0);
+});
+
+test('server throttle waits are seconds and never minutes', () => {
+  for (let hits = 1; hits <= 20; hits++) {
+    assert.ok(connectGate.rateLimitDelay(hits) <= 30000, `hit ${hits} was ${connectGate.rateLimitDelay(hits)}ms`);
+  }
+  assert.equal(connectGate.rateLimitDelay(1), 5000);
+  assert.equal(connectGate.rateLimitDelay(20), 30000);
+});

@@ -471,6 +471,7 @@ class ManagedBot {
     this._retries = 0;
     this._throttleHits = 0;
     this._rateLimitedUntil = 0;
+    this._gateKey = '';
     this._bannedUntil = 0;
     this._banText = '';
     this._sawKick = false;
@@ -1228,6 +1229,7 @@ class ManagedBot {
     this._rotateRoute = false;
     this._socketResets = 0;
     this._rateLimitedUntil = 0;
+    this._gateKey = '';
     this.wanted = false;
     this._clearTimers();
     this._stopAfk();
@@ -1269,6 +1271,9 @@ class ManagedBot {
     if (!this.wanted) return;
     if (this._gateTimer) { clearTimeout(this._gateTimer); this._gateTimer = null; }
     const gen = (this._gen = (this._gen || 0) + 1);
+    // A previous dial may have been cancelled before its race settled. Those
+    // reservations are short-lived and must never starve this new attempt.
+    proxyPool.releaseRace(this.id);
     // Webshare tunnels dial this bot's own host:port, so the public pool's
     // validation target is irrelevant while the rotating provider is active.
     if (!proxyPool.webshareActive() && this.host && proxyPool.target
@@ -1289,17 +1294,27 @@ class ManagedBot {
       this._scheduleReconnect(5000);
       return;
     }
+    // Claim the candidate IPs before opening sockets. Without this, every bot
+    // racing at once targets the same "best" proxy; Velocity then rate-limits
+    // that shared address while dozens of other routes sit unused.
+    const reserved = proxyPool.reserveRace(this.id, candidates);
+    if (!reserved.length) {
+      this.setStatus('reconnecting', 'Waiting for a free proxy route…');
+      this._scheduleReconnect(1200);
+      return;
+    }
     // The throttle is per egress IP. Skip routes that are still cooling and
     // wait for the nearest free slot rather than burning a good tunnel.
     const ready = [];
     let minWait = 0;
-    for (const px of candidates) {
+    for (const px of reserved) {
       const key = px.virtual ? `webshare:${this.id}` : px.ip;
       const w = connectGate.waitFor(key);
       if (w === 0) ready.push(px);
       else if (!minWait || w < minWait) minWait = w;
     }
     if (!ready.length) {
+      proxyPool.releaseRace(this.id);
       this.setStatus('connecting', 'Waiting for a connect slot…');
       this._gateTimer = setTimeout(() => {
         this._gateTimer = null;
@@ -1332,7 +1347,12 @@ class ManagedBot {
         failed.forEach((px) => proxyPool.reportFailure(px));
         failed.length = 0;
         const px = result.px;
-        connectGate.take(px.virtual ? `webshare:${this.id}` : px.ip);
+        // Release the multi-route race before pinning only the winner. No
+        // other bot can interleave here, so the winner stays single-owner.
+        proxyPool.releaseRace(this.id);
+        const gateKey = px.virtual ? `webshare:${this.id}` : px.ip;
+        this._gateKey = gateKey;
+        connectGate.take(gateKey);
         proxyPool.hold(this.id, px);
         const label = px.virtual ? 'Webshare tunnel' : `${px.ip}:${px.port}`;
         this.setStatus('connecting', px.virtual ? 'Opening Webshare tunnel…' : `Opening proxy ${px.ip}…`);
@@ -1350,6 +1370,7 @@ class ManagedBot {
       proxyPool.reportFailure(result.px);
       if (remaining > 0) return;
       settled = true;
+      proxyPool.releaseRace(this.id);
       const why = clean(result.err && result.err.message || result.err, 80);
       const routeLabel = result.label;
       this._proxyTries++;
@@ -1510,6 +1531,7 @@ class ManagedBot {
       this._socketResets = 0;
       this._throttleHits = 0;
       this._rateLimitedUntil = 0;
+      if (this._gateKey) connectGate.clearIpBlock(this._gateKey);
       this._bannedUntil = 0;
       this._banText = '';
       this._permanentBan = false;
@@ -1657,11 +1679,17 @@ class ManagedBot {
       }
       if (/slow down|connecting too quickly|too many connections|rate.?limit|throttl|too fast|try again later|too many login/i.test(r)) {
         this._throttleHits = (this._throttleHits || 0) + 1;
-        const steps = [180000, 360000, 600000, 900000, 1200000];
-        const wait = steps[Math.min(this._throttleHits - 1, steps.length - 1)] + Math.floor(Math.random() * 45000);
+        // The server's own text says a few seconds. A 3–20 minute pause (and
+        // worse, a global pause for every bot) was what kept the fleet offline.
+        const wait = connectGate.rateLimitDelay(this._throttleHits) + Math.floor(Math.random() * 3000);
+        const gateKey = this._gateKey || (this.proxy && this.proxy.ip) || '';
         this._rateLimitedUntil = now() + wait;
-        // Keep the entire fleet quiet too — every extra attempt extends the block.
-        connectGate.block(wait);
+        connectGate.blockIp(gateKey, wait);
+        // Rotate off the throttled egress address after the short cool-off
+        // instead of pinning this bot to it for minutes.
+        this._rotateRoute = true;
+        this._retries = 0;
+        this.addLog('warn', `Server rate-limited ${gateKey || 'this proxy IP'} — cooling ${Math.ceil(wait / 1000)}s and rotating.`);
       }
       const short = r.length > 220 ? r.slice(0, 217) + '…' : r;
       // Velocity sometimes drops a healthy session with this generic backend
