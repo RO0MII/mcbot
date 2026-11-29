@@ -65,6 +65,7 @@ function guardReconfigPackets(bot) {
 const proxyPool = require('./proxy-pool');
 const { classifyDisconnect, isTransientKick } = require('./route-outcome');
 const { parseBanDuration } = require('./ban-duration');
+const banKillSwitch = require('./ban-killswitch');
 const { runArenaWalk } = require('./arena-walker');
 const { chooseAfkAction } = require('./afk-decision');
 const { routeRetryDelay } = require('./reconnect-delay');
@@ -1578,6 +1579,14 @@ class ManagedBot {
           && ban.owner.toLowerCase() !== String(this.name || '').toLowerCase();
         if (!someoneElse) {
           this._banText = ban.text;
+          // A confirmed ban on any bot parks the whole fleet. Keep desiredOn
+          // false on disk so it survives a service restart; a human has to
+          // start the bots again.
+          if (banKillSwitch.shouldTrip(r, this.name)) {
+            banKillSwitch.trip(this.name, r);
+            const stopped = shutdownFleetForBan(this.name, r);
+            this.addLog('err', `Ban kill-switch tripped — ${stopped} bots stopped. Manual restart required.`);
+          }
           // Permanent bans are never auto-retried; temporary bans wait their
           // full stated duration (e.g. 3 days) and then auto-reconnect.
           this._permanentBan = ban.permanent;
@@ -3620,6 +3629,24 @@ function stats() {
   };
 }
 
+/** One confirmed player ban means nobody stays connected. `desiredOn` is
+ *  persisted as false so the fleet also stays down after a service restart —
+ *  only an explicit panel start brings bots back. */
+function shutdownFleetForBan(source, reason) {
+  let stopped = 0;
+  manager.bots.forEach((b) => {
+    b.desiredOn = false;
+    if (b.status !== 'stopped') {
+      b.stop(`Fleet offline — ban detected on ${source}`);
+      stopped++;
+    }
+    b.addLog('warn', `Fleet kill-switch: ${source} was banned — staying offline until manually restarted.`);
+  });
+  saveConfigs();
+  broadcast('stats', stats());
+  return stopped;
+}
+
 function snapshot() {
   const activity = [];
   Array.from(manager.bots.values()).forEach((b) => {
@@ -3631,6 +3658,7 @@ function snapshot() {
     groups: Array.from(manager.groups.values()).map((g) => publicGroup(g)),
     stats: stats(),
     activity: activity.slice(-80),
+    banKillSwitch: banKillSwitch.status(),
     startedAt: manager.startedAt,
     now: now(),
   };
@@ -3723,6 +3751,18 @@ async function handleApi(req, res, url) {
   if (!isAuthed(req)) return json(res, 401, { error: 'Not authenticated' });
 
   if (parts[1] === 'state' && method === 'GET') return json(res, 200, snapshot());
+
+  // Ban kill-switch status. Clearing the flag does not restart anything —
+  // bots stay off until a person starts them from the panel.
+  if (parts[1] === 'ban-killswitch' && method === 'GET') {
+    return json(res, 200, banKillSwitch.status());
+  }
+  if (parts[1] === 'ban-killswitch' && method === 'POST') {
+    let body;
+    try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+    if (body.clear) banKillSwitch.clear();
+    return json(res, 200, banKillSwitch.status());
+  }
 
   if (parts[1] === 'tpa-queue' && method === 'GET') {
     const q = manager.tpaQueue;
