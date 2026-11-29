@@ -112,6 +112,25 @@ test('a server rate limit during the handshake is not charged to the proxy route
   assert.equal(result.severity, null);
 });
 
+test('a stale kick message from a previous session cannot shield a dead handshake route', () => {
+  const result = classifyDisconnect({
+    proxy,
+    wanted: true,
+    connectedAt: 0,
+    sawKick: true,
+    lastKick: 'Unable to connect to auth: An internal server connection error occurred.',
+    rateLimitedUntil: 0,
+    transientKickUntil: 0,
+    ghostSessionUntil: 0,
+    permanentBan: false,
+    bannedUntil: 0,
+    now: 2000,
+  });
+  assert.equal(result.handshakeFailed, true);
+  assert.equal(result.routeFailed, true);
+  assert.equal(result.severity, 'cooldown');
+});
+
 test('an auth-backend kick is a server hiccup, not a dead proxy route', () => {
   assert.equal(isTransientKick('Unable to connect to auth: An internal server connection error occurred.'), true);
   assert.equal(isTransientKick('An internal error occurred in your connection'), true);

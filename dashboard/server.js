@@ -1348,6 +1348,10 @@ class ManagedBot {
     this._stopAfk();
     this._guardKicked = false;
     this._sawKick = false;
+    // A kick message belongs to the session that received it. Leaving it on
+    // the next socket makes a dead handshake look server-protected, so the
+    // bot loops on the same proxy instead of charging the route.
+    this._lastKick = '';
     this._loginPromptSeen = false;
     this._loginCooldown = 0;
     this._loginGaveUp = false;

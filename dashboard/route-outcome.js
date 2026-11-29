@@ -30,19 +30,28 @@ function classifyDisconnect(s) {
   // session. Switching proxy IPs cannot clear it; reconnecting too early just
   // burns every good route. Wait for the ghost session to expire instead.
   const ghostWait = Math.max(0, (Number(s.ghostSessionUntil) || 0) - now);
-  const protectedReason = !!(
+  // A kick seen in this session protects a live route from being blamed for
+  // a silent drop. But a stale lastKick string left over from an earlier
+  // session must never shield a fresh handshake: that pins the bot to a dead
+  // IP forever ("connecting…" → socketClosed → same IP, no route failure).
+  const sessionProtected = !!(
     s.sawKick || s.lastKick || s.permanentBan ||
     (Number(s.bannedUntil) > now) ||
     (Number(s.rateLimitedUntil) > now)
   );
-  // A kick or rate limit during the handshake is the server rejecting the
-  // login, not a dead proxy. Charging it to the route burns good IPs every
-  // time the server restarts or throttles a staggered fleet reconnect.
-  const handshakeFailed = !!(proxy && !connectedAt && ghostWait === 0 && !protectedReason);
+  // During the handshake only a live time window is real evidence that the
+  // server — not the proxy — rejected the login.
+  const handshakeProtected = !!(
+    s.permanentBan ||
+    (Number(s.bannedUntil) > now) ||
+    (Number(s.rateLimitedUntil) > now) ||
+    transientKick
+  );
+  const handshakeFailed = !!(proxy && !connectedAt && ghostWait === 0 && !handshakeProtected);
 
   const silentDrop = !!(
     proxy && s.wanted !== false && connectedAt && !handshakeFailed &&
-    !transientKick && !protectedReason && ghostWait === 0
+    !transientKick && !sessionProtected && ghostWait === 0
   );
 
   const routeFailed = handshakeFailed || silentDrop;
