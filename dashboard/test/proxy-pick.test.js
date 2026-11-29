@@ -50,3 +50,39 @@ test('pick drops a retired or quarantined sticky assignment', () => {
     proxyPool.log = saved.log;
   }
 });
+
+test('pickCandidates returns distinct IPs for a tunnel race without pinning them', () => {
+  const saved = {
+    alive: new Map(proxyPool.alive),
+    assignments: new Map(proxyPool.assignments),
+    names: new Map(proxyPool.names),
+    enabled: proxyPool.opts.enabled,
+    save: proxyPool._save,
+  };
+  proxyPool._save = () => {};
+  proxyPool.opts.enabled = true;
+  try {
+    proxyPool.alive.clear();
+    proxyPool.assignments.clear();
+    for (const [i, host] of ['a.test', 'b.test', 'b.test', 'c.test', 'd.test', 'e.test'].entries()) {
+      const key = `${host}:${2000 + i}`;
+      proxyPool.alive.set(key, {
+        key, host, port: 2000 + i, retired: false, quarantineUntil: 0,
+        latency: 20, successes: 0, source: 'user', protocol: 'socks5',
+      });
+    }
+    const list = proxyPool.pickCandidates('race-bot', 'tester', 4);
+    assert.equal(list.length, 4);
+    assert.equal(new Set(list.map((p) => p.ip)).size, 4);
+    assert.equal(proxyPool.assignments.has('race-bot'), false);
+  } finally {
+    proxyPool.alive.clear();
+    saved.alive.forEach((v, k) => proxyPool.alive.set(k, v));
+    proxyPool.assignments.clear();
+    saved.assignments.forEach((v, k) => proxyPool.assignments.set(k, v));
+    proxyPool.names.clear();
+    saved.names.forEach((v, k) => proxyPool.names.set(k, v));
+    proxyPool.opts.enabled = saved.enabled;
+    proxyPool._save = saved.save;
+  }
+});

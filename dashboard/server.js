@@ -1269,30 +1269,6 @@ class ManagedBot {
     if (!this.wanted) return;
     if (this._gateTimer) { clearTimeout(this._gateTimer); this._gateTimer = null; }
     const gen = (this._gen = (this._gen || 0) + 1);
-    // No direct path: local/private targets are no longer an exception, so a
-    // bot can never dial out with the host's real IP.
-    const px = proxyPool.pick(this.id, this.name);
-    if (!px) {
-      this.addLog('warn', 'No proxy route available — waiting for a route instead of connecting direct.');
-      this.setStatus('reconnecting', 'Waiting for a proxy route…');
-      this._scheduleReconnect(5000);
-      return;
-    }
-    // The throttle is per egress IP. Two bots on different routes may dial
-    // together; two bots sharing one route must be spaced out. Check first,
-    // then reserve only when ready, so a server block arriving mid-wait is
-    // still honoured without a waiting bot consuming extra slots.
-    const gateKey = px.virtual ? `webshare:${this.id}` : px.ip;
-    let wait = connectGate.waitFor(gateKey);
-    if (wait === 0) wait = connectGate.take(gateKey);
-    if (wait > 0) {
-      this.setStatus('connecting', 'Waiting for a connect slot…');
-      this._gateTimer = setTimeout(() => {
-        this._gateTimer = null;
-        if (this.wanted) this._connect();
-      }, wait);
-      return;
-    }
     // Webshare tunnels dial this bot's own host:port, so the public pool's
     // validation target is irrelevant while the rotating provider is active.
     if (!proxyPool.webshareActive() && this.host && proxyPool.target
@@ -1301,23 +1277,81 @@ class ManagedBot {
       proxyPool.setTarget(this.host, this.port);
     }
 
-    const routeLabel = px.virtual ? 'Webshare tunnel' : `${px.ip}:${px.port}`;
-    this.setStatus('connecting', px.virtual ? 'Opening Webshare tunnel…' : `Opening proxy ${px.ip}…`);
-    this.addLog('info', px.virtual
-      ? 'Routing through Webshare — fresh IP per bot…'
-      : `Routing through ${routeLabel} (${px.latency} ms)…`);
-    proxyPool.open(px, this.host, this.port, 9000).then((socket) => {
-      if (!this.wanted || gen !== this._gen) { try { socket.destroy(); } catch (_) {} return; }
-      // CONNECT success is only an endpoint probe. Spawn/AFK success later
-      // calls reportOk, which is the only thing that clears failure history.
-      proxyPool.probeOk(px, px.latency);
-      this._connectNow(px, socket);
-    }).catch((err) => {
-      if (!this.wanted || gen !== this._gen) return;
-      proxyPool.reportFailure(px);
-      // Drop the dead pin so the next attempt cannot reuse the same address.
-      proxyPool.release(this.id);
-      const why = clean(err && err.message || err, 80);
+    // No direct path: a bot can never dial out with the host's real IP.
+    // Endpoint liveness probes are cheap but do not prove a proxy can reach
+    // the game, so race several real tunnels and use the first one that
+    // completes. Without this, one dead route costs ~10s per retry and bots
+    // sit offline for minutes while the pool slowly discovers good routes.
+    const candidates = proxyPool.pickCandidates(this.id, this.name, 5);
+    if (!candidates.length) {
+      this.addLog('warn', 'No proxy route available — waiting for a route instead of connecting direct.');
+      this.setStatus('reconnecting', 'Waiting for a proxy route…');
+      this._scheduleReconnect(5000);
+      return;
+    }
+    // The throttle is per egress IP. Skip routes that are still cooling and
+    // wait for the nearest free slot rather than burning a good tunnel.
+    const ready = [];
+    let minWait = 0;
+    for (const px of candidates) {
+      const key = px.virtual ? `webshare:${this.id}` : px.ip;
+      const w = connectGate.waitFor(key);
+      if (w === 0) ready.push(px);
+      else if (!minWait || w < minWait) minWait = w;
+    }
+    if (!ready.length) {
+      this.setStatus('connecting', 'Waiting for a connect slot…');
+      this._gateTimer = setTimeout(() => {
+        this._gateTimer = null;
+        if (this.wanted) this._connect();
+      }, minWait);
+      return;
+    }
+
+    this.setStatus('connecting', ready.length > 1
+      ? 'Finding a working proxy…'
+      : `Opening proxy ${ready[0].ip}…`);
+    if (ready.length > 1) {
+      this.addLog('info', `Racing ${ready.length} proxy routes to ${this.host}:${this.port}…`);
+    }
+
+    let settled = false;
+    let remaining = ready.length;
+    const failed = [];
+    const onResult = (result) => {
+      remaining--;
+      if (!this.wanted || gen !== this._gen) {
+        if (result.ok) { try { result.socket.destroy(); } catch (_) {} }
+        return;
+      }
+      if (result.ok) {
+        if (settled) { try { result.socket.destroy(); } catch (_) {} return; }
+        settled = true;
+        // Every route that lost the race was genuinely unreachable. Cool them
+        // now so future dials do not waste time on the same dead addresses.
+        failed.forEach((px) => proxyPool.reportFailure(px));
+        failed.length = 0;
+        const px = result.px;
+        connectGate.take(px.virtual ? `webshare:${this.id}` : px.ip);
+        proxyPool.hold(this.id, px);
+        const label = px.virtual ? 'Webshare tunnel' : `${px.ip}:${px.port}`;
+        this.setStatus('connecting', px.virtual ? 'Opening Webshare tunnel…' : `Opening proxy ${px.ip}…`);
+        this.addLog('info', px.virtual
+          ? 'Routing through Webshare — fresh IP per bot…'
+          : `Routing through ${label} (${px.latency} ms)…`);
+        // CONNECT success is only an endpoint probe. Spawn/AFK success later
+        // calls reportOk, which is the only thing that clears failure history.
+        proxyPool.probeOk(px, px.latency);
+        this._connectNow(px, result.socket);
+        return;
+      }
+      if (settled) return;
+      failed.push(result.px);
+      proxyPool.reportFailure(result.px);
+      if (remaining > 0) return;
+      settled = true;
+      const why = clean(result.err && result.err.message || result.err, 80);
+      const routeLabel = result.label;
       this._proxyTries++;
       // Webshare answers 402 when the account bandwidth is exhausted. Retrying
       // every few seconds only spams logs — park the fleet with one clear
@@ -1332,16 +1366,22 @@ class ManagedBot {
         this.setStatus('reconnecting', 'Webshare limit reached — renewal needed');
         return;
       }
-      // A rotating tunnel is retried even when the public pool is empty —
-      // otherwise a fresh-IP route would be skipped on the first failure.
-      if (this._proxyTries < 3 && px && (px.virtual || proxyPool.summary().total)) {
+      if (this._proxyTries < 3 && (result.px.virtual || proxyPool.summary().total)) {
         this.addLog('warn', `${routeLabel} unreachable (${why}) — trying another route.`);
         this._later(() => this._connect(), 600);
         return;
       }
       this._proxyTries = 0;
-      this.addLog('warn', `${routeLabel} unreachable (${why}) — no direct fallback; retrying with a fresh proxy.`);
+      this.addLog('warn', `${routeLabel} and ${ready.length - 1} other route(s) unreachable (${why}) — no direct fallback; retrying with a fresh proxy.`);
       this._scheduleReconnect(4000 + Math.floor(Math.random() * 3000));
+    };
+
+    ready.forEach((px) => {
+      const label = px.virtual ? 'Webshare tunnel' : `${px.ip}:${px.port}`;
+      proxyPool.open(px, this.host, this.port, 9000).then(
+        (socket) => ({ ok: true, px, socket, label }),
+        (err) => ({ ok: false, px, err, label }),
+      ).then(onResult);
     });
   }
 

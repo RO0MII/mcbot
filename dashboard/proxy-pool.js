@@ -913,16 +913,26 @@ class ProxyPool {
       this.assignments.delete(botId);
       this._save();
     }
-    if (!this.alive.size) return null;
+    const ranked = this.rankedCandidates(botId, now);
+    if (!ranked.length) return null;
+    const chosen = ranked[0];
+    this.assignments.set(botId, chosen.key);
+    this._save();
+    return this._public(chosen);
+  }
+
+  /** Free, healthy routes ordered by proven session quality. Used both by
+   *  pick() and by the parallel tunnel race in the bot dial path. */
+  rankedCandidates(botId, now = Date.now()) {
+    if (!this.alive.size) return [];
     const perIp = this._ipCounts(botId);
     const healthy = Array.from(this.alive.values()).filter((p) => !isQuarantined(p, now));
-    if (!healthy.length) return null;
+    if (!healthy.length) return [];
     const free = healthy.filter((p) => (perIp.get(p.host) || 0) < this.opts.maxPerIp);
     // Strict one-bot-per-IP: a drained pool must not put two bots behind one
     // address. Velocity treats the second session as a rate-limit/backend
     // error, so waiting for a free route is safer than sharing one.
-    if (!free.length) return null;
-    const candidates = free;
+    if (!free.length) return [];
     // The longest clean sessions win first: a route that stayed online for
     // hours is a better bet than one that merely accumulated many short
     // wins. Then recovering/trial routes, public Asian routes, and finally
@@ -937,7 +947,7 @@ class ProxyPool {
       if (p.source === 'user') return 4;
       return 4;
     };
-    const tiered = candidates.slice().sort((a, b) => {
+    const tiered = free.slice().sort((a, b) => {
       return tierRank(a) - tierRank(b)
         || (b.bestUptimeMs || 0) - (a.bestUptimeMs || 0)
         || (b.totalUptimeMs || 0) - (a.totalUptimeMs || 0)
@@ -946,14 +956,35 @@ class ProxyPool {
     const bestRank = tierRank(tiered[0]);
     const tier = tiered.filter((p) => tierRank(p) === bestRank);
     const freeInTier = tier.filter((p) => !perIp.has(p.host));
-    const ranked = freeInTier.length ? freeInTier : tier;
-    // Give the bot the best available route, not a weighted lottery: a route
-    // with more probe successes but a worse session record must not win. Once
-    // this IP is pinned, the next bot gets the next best free one.
-    const chosen = ranked[0];
-    this.assignments.set(botId, chosen.key);
-    this._save();
-    return this._public(chosen);
+    return freeInTier.length ? freeInTier : tier;
+  }
+
+  /** Several distinct candidate routes for one dial. The bot races a real
+   *  tunnel to the game server through all of them: an endpoint liveness
+   *  probe does not prove the proxy can actually reach the game. No pin is
+   *  taken here — only the winning route is held after a successful CONNECT. */
+  pickCandidates(botId, name, limit = 4) {
+    if (!this.opts.enabled || this.webshareActive()) return [];
+    if (name) this.names.set(botId, name);
+    this._pruneAssignments();
+    const now = Date.now();
+    const stickyKey = this.assignments.get(botId);
+    const sticky = stickyKey && this.alive.get(stickyKey);
+    const useSticky = sticky && !sticky.retired && !(sticky.quarantineUntil > now);
+    const ranked = this.rankedCandidates(botId, now);
+    const seen = new Set();
+    const out = [];
+    if (useSticky) {
+      seen.add(sticky.host);
+      out.push(this._public(sticky));
+    }
+    for (const p of ranked) {
+      if (seen.has(p.host)) continue;
+      seen.add(p.host);
+      out.push(this._public(p));
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   /** Cheap liveness probe: open a TCP socket to the proxy endpoint only.
