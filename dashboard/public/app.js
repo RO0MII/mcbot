@@ -24,7 +24,9 @@ const fmtCompact = (n) => {
   if (n >= 1e3) return (n / 1e3).toFixed(n % 1e3 ? 1 : 0) + 'K';
   return String(Math.round(n));
 };
-const statusMeta = (bot) => (bot && bot.afkArena && bot.status === 'online'
+const statusMeta = (bot) => (bot && bot.banLocked
+  ? { label: 'Banned', pill: 'pill--error', dot: 'error' }
+  : bot && bot.afkArena && bot.status === 'online'
   ? { label: 'AFK arena', pill: 'pill--afk', dot: 'online' }
   : {
   online: { label: 'Online', pill: 'pill--online', dot: 'online' },
@@ -45,7 +47,8 @@ function appealDraft(bot) {
     + (id ? 'My ban ID is ' + id[1] + '. ' : '')
     + 'Could you please review it and consider unbanning me? I will follow the rules going forward.\n\nThank you.';
 }
-const isActive = (bot) => !!bot && ['online', 'connecting', 'reconnecting', 'banned'].includes(bot.status);
+const isLocked = (bot) => !!bot && !!bot.banLocked;
+const isActive = (bot) => !!bot && !isLocked(bot) && ['online', 'connecting', 'reconnecting', 'banned'].includes(bot.status);
 const findBot = (id) => (state.bots || []).find((b) => b.id === id) || null;
 const initial = (name) => String(name || '?').trim().charAt(0).toUpperCase() || '?';
 const serverKey = (b) => b.host + ':' + b.port;
@@ -94,6 +97,11 @@ const AUTOMATION_SWITCHES = [
   { key: 'tpKiller', label: 'TPA killer', hint: 'Accept a target TPA request and run the attack loop.' },
   { key: 'guiManager', label: 'GUI manager', hint: 'Enable the !gui, !click, !shift and !close helpers.' },
   { key: 'scriptsEnabled', label: 'Scripts', hint: 'Run this bot’s interval and message-trigger scripts.' },
+];
+const AUTOMATION_GROUPS = [
+  { id: 'farming', label: 'Farming', icon: 'cube', hint: 'Passive loops that keep the bot earning.', keys: ['boneCollector', 'mineAndSell', 'inventoryCleaner'] },
+  { id: 'combat', label: 'Combat', icon: 'shield', hint: 'Reactive helpers for fights and TPAs.', keys: ['tpKiller'] },
+  { id: 'utility', label: 'Utility', icon: 'zap', hint: 'Controls, quick actions and scripts.', keys: ['guiManager', 'scriptsEnabled'] },
 ];
 const TP_KILL_MODES = ['off', 'main', 'send', 'status'];
 const AUTH_MODES = ['offline', 'microsoft'];
@@ -169,9 +177,62 @@ function groupedFleetHtml(kind, selectedId) {
   const sections = fleetGroupSections();
   const all = state.bots || [];
   const running = all.filter(isRunning).length;
-  return '<div class="ops-groups__head"><div><b>Fleet groups</b><span>' + running + '/' + all.length + ' running</span></div>'
-    + '<button class="btn btn-ghost btn-sm" data-action="group-sort">' + icon('list') + '<span>Sorted: ' + esc(state.groupSort) + '</span></button></div>'
-    + (sections.length ? sections.map((s) => groupSectionHtml(s, kind, selectedId)).join('') : '<div class="group__empty">No groups yet.</div>');
+  return '<div class="ops-rail__tools">'
+    + '<label class="search ops-search"><svg class="ico" aria-hidden="true"><use href="#i-search"></use></svg>'
+    + '<input data-ops-search type="search" placeholder="Find a bot…" autocomplete="off" aria-label="Search fleet" value="' + esc(state.opsQuery || '') + '" /></label>'
+    + '<div class="ops-rail__meta"><span><i class="status-dot online"></i><b>' + running + '</b> running</span><span><b data-f="ops-visible-count">' + all.length + '</b> shown</span></div>'
+    + '</div>'
+    + '<div class="ops-rail__groups" data-f="ops-groups-list">'
+    + (sections.length ? sections.map((s) => groupSectionHtml(s, kind, selectedId)).join('') : '<div class="group__empty">No groups yet.</div>')
+    + '<div class="ops-rail__empty" data-f="ops-no-match" hidden>No bots match that search.</div>'
+    + '</div>'
+    + '<div class="ops-rail__foot"><button class="btn btn-ghost btn-sm" data-action="group-sort">' + icon('list') + '<span>Sort: ' + esc(state.groupSort) + '</span></button></div>';
+}
+function filterOpsRail() {
+  const rail = $('[data-f="ops-groups"]');
+  if (!rail) return;
+  const q = String(state.opsQuery || '').trim().toLowerCase();
+  let visible = 0;
+  $$('.group', rail).forEach((group) => {
+    let n = 0;
+    $$('.opbot', group).forEach((row) => {
+      const hit = !q || row.textContent.toLowerCase().includes(q);
+      row.hidden = !hit;
+      if (hit) n += 1;
+    });
+    group.hidden = n === 0;
+    visible += n;
+  });
+  const empty = rail.querySelector('[data-f="ops-no-match"]');
+  if (empty) empty.hidden = visible !== 0 || !q;
+  const count = rail.querySelector('[data-f="ops-visible-count"]');
+  if (count) count.textContent = String(visible);
+}
+function opsBotSummaryHtml(kind, bot) {
+  if (!bot) return '<div class="ops-summary ops-summary--empty" data-f="' + kind + '-summary">' + icon('users') + '<span>Select a bot to begin.</span></div>';
+  const st = statusMeta(bot);
+  const isScripts = kind === 'scripts';
+  const scripts = state.scripts.get(bot.id) || [];
+  const enabled = scripts.filter((s) => s.enabled).length;
+  const eff = automationEffective(bot.id);
+  const modules = AUTOMATION_SWITCHES.filter((s) => !!eff[s.key]).length;
+  const detail = isScripts
+    ? (scripts.length + ' script' + (scripts.length === 1 ? '' : 's') + (scripts.length ? ' · ' + enabled + ' enabled' : ' · none yet'))
+    : (modules + ' of ' + AUTOMATION_SWITCHES.length + ' modules on');
+  const actions = isScripts
+    ? '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="start">' + icon('play') + '<span>Start</span></button>'
+      + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="stop">' + icon('stop') + '<span>Stop</span></button>'
+      + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="reload">' + icon('restart') + '<span>Reload</span></button>'
+      + '<button class="btn btn-ghost btn-sm" type="button" data-action="bot-page" data-id="' + esc(bot.id) + '">' + icon('user') + '<span>Open bot</span></button>'
+    : '<button class="btn btn-ghost btn-sm" type="button" data-action="bot-page" data-id="' + esc(bot.id) + '">' + icon('user') + '<span>Open bot</span></button>';
+  return '<div class="ops-summary" data-f="' + kind + '-summary">'
+    + '<div class="ops-summary__bot">'
+    + '<span class="ops-summary__av">' + esc(initial(bot.name)) + '<img src="/api/skin/' + encodeURIComponent(bot.name) + '?kind=head&size=64" alt="" loading="lazy" decoding="async" /></span>'
+    + '<div class="ops-summary__copy"><b>' + esc(bot.name) + '</b><em>' + esc(serverLabel(bot)) + ' · ' + esc(detail) + '</em></div>'
+    + '</div>'
+    + '<div class="ops-summary__state"><span class="pill ' + st.pill + '"><i></i>' + esc(st.label) + '</span></div>'
+    + '<div class="ops-summary__actions">' + actions + '</div>'
+    + '</div>';
 }
 
 /* ── automation helpers ── */
@@ -195,35 +256,57 @@ function coordInputs(botId, field, label, value) {
   return '<div class="afield afield--coords"><span class="afield__label">' + esc(label) + '</span><div class="coords">' + one('x') + one('y') + one('z') + '</div></div>';
 }
 function automationFormHtml(bot) {
-  if (!bot) return '<div class="ops-empty">Select a bot to configure automation.</div>';
+  if (!bot) return '<div class="ops-empty">' + icon('zap') + '<span>Select a bot to configure automation.</span></div>';
   const id = bot.id;
   const cfg = automationCache(id);
   if (!cfg) return '<div class="ops-loading">' + icon('zap') + '<span>Loading automation for ' + esc(bot.name) + '…</span></div>';
   const eff = automationEffective(id);
   const dirty = !!automationDraftFor(id);
-  const sw = AUTOMATION_SWITCHES.map((s) => '<div class="afield afield--switch">'
-    + '<div class="afield__copy"><b>' + esc(s.label) + '</b><span>' + esc(s.hint) + '</span></div>'
-    + '<button class="switch' + (eff[s.key] ? ' is-on' : '') + '" type="button" role="switch" aria-checked="' + String(!!eff[s.key]) + '" data-action="automation-toggle" data-id="' + esc(id) + '" data-field="' + s.key + '"><span class="switch__track"><span class="switch__thumb"></span></span><span class="switch__label">' + (eff[s.key] ? 'On' : 'Off') + '</span></button>'
-    + '</div>').join('');
+  const onCount = AUTOMATION_SWITCHES.filter((s) => !!eff[s.key]).length;
+  const groups = AUTOMATION_GROUPS.map((g) => {
+    const rows = g.keys.map((key) => {
+      const s = AUTOMATION_SWITCHES.find((x) => x.key === key);
+      return '<div class="afield afield--switch">'
+        + '<div class="afield__copy"><b>' + esc(s.label) + '</b><span>' + esc(s.hint) + '</span></div>'
+        + '<button class="switch' + (eff[s.key] ? ' is-on' : '') + '" type="button" role="switch" aria-checked="' + String(!!eff[s.key]) + '" data-action="automation-toggle" data-id="' + esc(id) + '" data-field="' + s.key + '"><span class="switch__track"><span class="switch__thumb"></span></span><span class="switch__label">' + (eff[s.key] ? 'On' : 'Off') + '</span></button>'
+        + '</div>';
+    }).join('');
+    const active = g.keys.filter((k) => !!eff[k]).length;
+    return '<section class="ops-module' + (active ? ' is-on' : '') + '">'
+      + '<header class="ops-module__head"><span class="ops-module__ico">' + icon(g.icon) + '</span>'
+      + '<div><b>' + esc(g.label) + '</b><span>' + esc(g.hint) + '</span></div>'
+      + '<em>' + active + '/' + g.keys.length + '</em></header>'
+      + '<div class="ops-module__rows">' + rows + '</div></section>';
+  }).join('');
   const textField = (field, label, value, hint) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><input type="text" data-field="' + field + '" value="' + esc(value == null ? '' : value) + '"' + (hint ? ' placeholder="' + esc(hint) + '"' : '') + ' /></label>';
   const numField = (field, label, value, opts) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><input type="number" data-field="' + field + '" value="' + esc(value == null ? '' : value) + '"' + (opts || '') + ' /></label>';
   const selectField = (field, label, options, value) => '<label class="afield"><span class="afield__label">' + esc(label) + '</span><select data-field="' + field + '">' + options.map((o) => '<option value="' + esc(o) + '"' + (o === value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select></label>';
   return '<form class="ops-form automation-form" data-automation-form data-bot-id="' + esc(id) + '" autocomplete="off">'
-    + '<div class="ops-form__head"><div><h3>' + esc(bot.name) + '</h3><p>' + esc(serverLabel(bot)) + ' · automation is off by default.</p></div>'
-    + '<span class="pill ' + (isRunning(bot) ? 'pill--online' : 'pill--offline') + '"><i></i>' + (isRunning(bot) ? 'running' : 'stopped') + '</span></div>'
-    + '<div class="ops-switches">' + sw + '</div>'
-    + '<div class="ops-form__grid">'
-    + numField('boneSlot', 'Bone collect slot (0–53)', eff.boneSlot, ' min="0" max="53" inputmode="numeric"')
-    + numField('boneDelayMs', 'Bone cycle delay (ms)', eff.boneDelayMs, ' min="1000" max="300000" step="500" inputmode="numeric"')
-    + textField('mineBlock', 'Mine block', eff.mineBlock, 'stone')
-    + numField('mineRadius', 'Mine radius', eff.mineRadius, ' min="1" max="64" inputmode="numeric"')
-    + textField('tpKillTarget', 'TPA kill target', eff.tpKillTarget, 'player name')
-    + selectField('tpKillMode', 'TPA kill mode', TP_KILL_MODES, eff.tpKillMode)
-    + coordInputs(id, 'boneSpawner', 'Bone spawner XYZ', eff.boneSpawner)
-    + coordInputs(id, 'boneChest', 'Bone chest XYZ', eff.boneChest)
-    + selectField('authMode', 'Auth mode (display only)', AUTH_MODES, eff.authMode)
-    + textField('botWebhook', 'Bot webhook (display only)', eff.botWebhook, 'https://discord.com/api/webhooks/…')
-    + '</div>'
+    + '<div class="ops-form__intro"><div><h3>Modules</h3><p>Turn on only what this bot should do. Changes apply when you save.</p></div>'
+    + '<span class="ops-form__count"><b>' + onCount + '</b> active</span></div>'
+    + '<div class="ops-modules">' + groups + '</div>'
+    + '<details class="ops-advanced">'
+    + '<summary><span class="ops-advanced__label">' + icon('edit') + '<b>Advanced settings</b></span><em>Slots, coordinates, modes</em>' + icon('arrow', 'ico ops-advanced__chev') + '</summary>'
+    + '<div class="ops-advanced__body">'
+    + '<div class="ops-fieldgroup"><h4>Bone collector</h4><div class="ops-form__grid">'
+    + numField('boneSlot', 'Collect slot (0–53)', eff.boneSlot, ' min="0" max="53" inputmode="numeric"')
+    + numField('boneDelayMs', 'Cycle delay (ms)', eff.boneDelayMs, ' min="1000" max="300000" step="500" inputmode="numeric"')
+    + coordInputs(id, 'boneSpawner', 'Spawner XYZ', eff.boneSpawner)
+    + coordInputs(id, 'boneChest', 'Chest XYZ', eff.boneChest)
+    + '</div></div>'
+    + '<div class="ops-fieldgroup"><h4>Mining</h4><div class="ops-form__grid">'
+    + textField('mineBlock', 'Block to mine', eff.mineBlock, 'stone')
+    + numField('mineRadius', 'Search radius', eff.mineRadius, ' min="1" max="64" inputmode="numeric"')
+    + '</div></div>'
+    + '<div class="ops-fieldgroup"><h4>TPA killer</h4><div class="ops-form__grid">'
+    + textField('tpKillTarget', 'Target player', eff.tpKillTarget, 'player name')
+    + selectField('tpKillMode', 'Mode', TP_KILL_MODES, eff.tpKillMode)
+    + '</div></div>'
+    + '<div class="ops-fieldgroup"><h4>Stored reference</h4><div class="ops-form__grid">'
+    + selectField('authMode', 'Auth mode', AUTH_MODES, eff.authMode)
+    + textField('botWebhook', 'Webhook', eff.botWebhook, 'https://discord.com/api/webhooks/…')
+    + '</div></div>'
+    + '</div></details>'
     + '<p class="ops-note">' + icon('lock') + '<span>Auth mode and webhook are stored for reference only. The dashboard never asks for or stores a payout password.</span></p>'
     + '<div class="dirtybar' + (dirty ? ' is-on' : '') + '" data-f="automation-dirty"' + (dirty ? '' : ' hidden') + '>'
     + '<span>' + icon('alert') + 'Unsaved changes</span>'
@@ -419,6 +502,7 @@ const state = {
   _inflight: { logs: {}, inv: {}, automation: {}, scripts: {}, discord: {} },
   groupSort: 'name',
   groupOpen: {},
+  opsQuery: '',
   opsBotId: null,
   scriptBotId: null,
   automation: new Map(),
@@ -427,6 +511,7 @@ const state = {
   aliases: null,
   discord: new Map(),
   payout: null,
+  payoutFilter: 'all',
   _payBusy: false,
 };
 
@@ -825,9 +910,12 @@ function botCard(bot) {
   const loginLabel = bot.loggedIn ? 'Verified' : (bot.autoLogin ? 'Auto' : 'Off');
   const loginCls = bot.loggedIn ? 'good' : (bot.autoLogin ? '' : 'warn');
   const active = isActive(bot);
-  return '<article class="bot-card' + (bot.status === 'online' ? ' is-online' : '') + '" data-bot="' + esc(bot.id) + '">'
+  const locked = isLocked(bot);
+  return '<article class="bot-card' + (bot.status === 'online' ? ' is-online' : '') + (locked ? ' is-banned' : '') + '" data-bot="' + esc(bot.id) + '">'
     + '<div class="bot-card__top">'
-    + '<button class="bot-avatar" type="button" data-action="bot-page" data-id="' + esc(bot.id) + '" title="Open ' + esc(bot.name) + '"><span class="avatar-initial">' + esc(initial(bot.name)) + '</span><img src="/api/skin/' + encodeURIComponent(bot.name) + '?kind=head&size=64" alt="" loading="lazy" decoding="async" /><span class="status-dot ' + st.dot + '" data-f="dot"></span></button>'
+    + '<button class="bot-avatar" type="button" data-action="bot-page" data-id="' + esc(bot.id) + '" title="Open ' + esc(bot.name) + '"><span class="avatar-initial">' + esc(initial(bot.name)) + '</span><img src="/api/skin/' + encodeURIComponent(bot.name) + '?kind=head&size=64" alt="" loading="lazy" decoding="async" /><span class="status-dot ' + st.dot + '" data-f="dot"></span>'
+    + (locked ? '<span class="bot-ban-badge" data-f="ban-badge" title="Permanently banned — start disabled">' + icon('lock') + '<b>BANNED</b></span>' : '')
+    + '</button>'
     + '<button class="bot-id" type="button" data-action="bot-page" data-id="' + esc(bot.id) + '"><h3>' + esc(bot.name) + '</h3><p><i class="server-dot"></i>' + esc(serverLabel(bot)) + '</p></button>'
     + '<span class="pill ' + st.pill + '" data-f="pill"><i></i>' + st.label + '</span>'
     + '</div>'
@@ -843,10 +931,10 @@ function botCard(bot) {
     + '<div data-f="inv" data-sig="' + esc(invStripSig(bot)) + '">' + invStripHtml(bot) + '</div>'
     + '<div class="bot-last" data-f="last" title="' + esc(last) + '">' + esc(last) + '</div>'
     + '<div class="bot-actions">'
-    + '<button class="switch ' + (active ? 'is-on' : '') + '" type="button" role="switch" aria-checked="' + String(active) + '" data-action="toggle" data-id="' + esc(bot.id) + '" data-f="switch" aria-label="' + (active ? 'Stop' : 'Start') + ' ' + esc(bot.name) + '"><span class="switch__track"><span class="switch__thumb"></span></span><span class="switch__label" data-f="switch-label">' + (active ? 'On' : 'Off') + '</span></button>'
+    + '<button class="switch ' + (active ? 'is-on' : '') + '" type="button" role="switch" aria-checked="' + String(active) + '" data-action="toggle" data-id="' + esc(bot.id) + '" data-f="switch" aria-label="' + (locked ? 'Start disabled for ' : (active ? 'Stop ' : 'Start ')) + esc(bot.name) + '"' + (locked ? ' disabled title="Permanently banned — start disabled"' : '') + '><span class="switch__track"><span class="switch__thumb"></span></span><span class="switch__label" data-f="switch-label">' + (active ? 'On' : 'Off') + '</span></button>'
     + '<button class="btn btn-ghost btn-sm" data-action="console" data-id="' + esc(bot.id) + '">' + icon('terminal') + '<span>Console</span></button>'
     + '<button class="icon-btn" data-action="bot-page" data-id="' + esc(bot.id) + '" title="Open full page" aria-label="Open ' + esc(bot.name) + '">' + icon('arrow') + '</button>'
-    + '<button class="icon-btn" data-action="restart" data-id="' + esc(bot.id) + '" title="Restart" aria-label="Restart ' + esc(bot.name) + '">' + icon('restart') + '</button>'
+    + '<button class="icon-btn" data-action="restart" data-id="' + esc(bot.id) + '" title="' + (locked ? 'Start disabled — banned account' : 'Restart') + '" aria-label="Restart ' + esc(bot.name) + '"' + (locked ? ' disabled' : '') + '>' + icon('restart') + '</button>'
     + '<button class="icon-btn icon-btn--danger" data-action="delete-bot" data-id="' + esc(bot.id) + '" title="Delete bot" aria-label="Delete ' + esc(bot.name) + '">' + icon('trash') + '</button>'
     + '</div>'
     + '</article>';
@@ -856,7 +944,21 @@ function patchBotCard(bot) {
   if (!card) return;
   const st = statusMeta(bot);
   const active = isActive(bot);
+  const locked = isLocked(bot);
   card.classList.toggle('is-online', bot.status === 'online');
+  card.classList.toggle('is-banned', locked);
+  const avatar = card.querySelector('.bot-avatar');
+  if (avatar) {
+    let badge = avatar.querySelector('[data-f="ban-badge"]');
+    if (locked && !badge) {
+      badge = document.createElement('span');
+      badge.className = 'bot-ban-badge';
+      badge.setAttribute('data-f', 'ban-badge');
+      badge.title = 'Permanently banned — start disabled';
+      badge.innerHTML = icon('lock') + '<b>BANNED</b>';
+      avatar.appendChild(badge);
+    } else if (!locked && badge) badge.remove();
+  }
   const pill = card.querySelector('[data-f="pill"]');
   if (pill) { const cls = 'pill ' + st.pill; if (pill.className !== cls) pill.className = cls; if (pill.innerHTML !== '<i></i>' + st.label) pill.innerHTML = '<i></i>' + st.label; }
   const dot = card.querySelector('[data-f="dot"]');
@@ -877,6 +979,16 @@ function patchBotCard(bot) {
     if (sw.getAttribute('aria-checked') !== String(active)) sw.setAttribute('aria-checked', String(active));
     const l = sw.querySelector('[data-f="switch-label"]');
     if (l) { const label = active ? 'On' : 'Off'; if (l.textContent !== label) l.textContent = label; }
+    if (sw.disabled !== locked) sw.disabled = locked;
+    const label = locked ? 'Start disabled for ' + bot.name : (active ? 'Stop ' : 'Start ') + bot.name;
+    if (sw.getAttribute('aria-label') !== label) sw.setAttribute('aria-label', label);
+    if (locked) sw.title = 'Permanently banned — start disabled';
+    else sw.removeAttribute('title');
+  }
+  const restart = card.querySelector('[data-action="restart"]');
+  if (restart) {
+    if (restart.disabled !== locked) restart.disabled = locked;
+    restart.title = locked ? 'Start disabled — banned account' : 'Restart';
   }
   const players = card.querySelector('[data-f="players"]');
   if (players) { const v = bot.status === 'online' ? String(bot.players || 0) : '—'; if (players.textContent !== v) players.textContent = v; }
@@ -972,11 +1084,12 @@ function playerCardHtml(bot) {
     + '<span class="ptag ptag--mono' + (pos ? '' : ' hidden') + '" data-f="hero-pos">' + icon('cube') + ' <span data-f="hero-pos-text">' + esc(pos) + '</span></span>'
     + '<span class="ptag ptag--afk' + (bot.afkArena ? '' : ' hidden') + '" data-f="hero-arena">' + icon('clock') + ' AFK arena</span>'
     + '<span class="ptag ' + (bot.loggedIn ? 'is-good' : '') + '" data-f="hero-tag">' + icon('shield') + ' ' + (bot.loggedIn ? 'Logged in' : 'Auto login') + '</span>';
-  return '<section class="pcard' + (bot.status === 'online' ? ' is-online' : '') + '">'
+  return '<section class="pcard' + (bot.status === 'online' ? ' is-online' : '') + (isLocked(bot) ? ' is-banned' : '') + '">'
     + '<div class="pcard__skin">'
     + '<div class="pcard__stage"><span class="pcard__halo" aria-hidden="true"></span><span class="avatar-initial">' + esc(initial(bot.name)) + '</span>'
     + '<img class="pcard__img" src="/api/skin/' + encodeURIComponent(bot.name) + '?kind=body&size=220" alt="" loading="lazy" decoding="async" /></div>'
     + '<span class="status-dot ' + st.dot + '" data-f="hero-dot"></span>'
+    + (isLocked(bot) ? '<span class="bot-ban-badge" title="Permanently banned — start disabled">' + icon('lock') + '<b>BANNED</b></span>' : '')
     + '</div>'
     + '<div class="pcard__main">'
     + '<span class="pcard__eyebrow"><i></i>Player</span>'
@@ -997,15 +1110,15 @@ function playerCardHtml(bot) {
     + '</div>'
     + '</div>'
     + '<div class="pcard__actions">'
-    + '<button class="btn btn-ghost btn-sm" data-action="toggle" data-id="' + esc(bot.id) + '">' + icon(isActive(bot) ? 'stop' : 'play') + '<span>' + (isActive(bot) ? 'Stop' : 'Start') + '</span></button>'
-    + '<button class="btn btn-ghost btn-sm" data-action="restart" data-id="' + esc(bot.id) + '">' + icon('restart') + '<span>Restart</span></button>'
+    + '<button class="btn btn-ghost btn-sm" data-action="toggle" data-id="' + esc(bot.id) + '"' + (isLocked(bot) ? ' disabled title="Permanently banned — start disabled"' : '') + '>' + icon(isLocked(bot) ? 'lock' : (isActive(bot) ? 'stop' : 'play')) + '<span>' + (isLocked(bot) ? 'Start disabled' : (isActive(bot) ? 'Stop' : 'Start')) + '</span></button>'
+    + '<button class="btn btn-ghost btn-sm" data-action="restart" data-id="' + esc(bot.id) + '"' + (isLocked(bot) ? ' disabled title="Start disabled — banned account"' : '') + '>' + icon('restart') + '<span>Restart</span></button>'
     + '<button class="btn btn-ghost btn-sm" data-action="auto-eat" data-id="' + esc(bot.id) + '">' + icon('zap') + '<span>Auto-eat</span></button>'
     + '<button class="btn btn-ghost btn-sm btn-danger-ghost" data-action="delete-bot" data-id="' + esc(bot.id) + '">' + icon('trash') + '<span>Delete</span></button>'
     + '<span class="pcard__spacer"></span>'
     + '<button class="btn btn-primary btn-sm" data-action="add">' + icon('plus') + '<span>New bot</span></button>'
     + '</div>'
     + '<div class="pcard__alert' + (bot.banned ? '' : ' hidden') + '" data-f="pc-alert">' + icon('alert')
-    + '<div><b data-f="pc-alert-title">' + (bot.permanentBan ? 'Permanently banned — auto-reconnect paused' : 'Banned by the server') + '</b>'
+    + '<div><b data-f="pc-alert-title">' + (bot.banLocked ? 'Permanently banned — start disabled' : (bot.permanentBan ? 'Permanently banned — auto-reconnect paused' : 'Banned by the server')) + '</b>'
     + '<span data-f="pc-alert-text">' + esc(bot.banText || '') + '</span>'
     + (bot.appealUrl ? '<div class="pcard__alert-actions"><a class="btn btn-ghost btn-sm" href="' + esc(bot.appealUrl) + '" target="_blank" rel="noopener">Contact staff</a>'
       + '<button class="btn btn-ghost btn-sm" type="button" data-action="copy-appeal" data-id="' + esc(bot.id) + '">Copy appeal</button></div>' : '')
@@ -1071,6 +1184,8 @@ function botPageHtml() {
 function patchBotPage(bot) {
   const root = $('#view');
   if (!root || !root.querySelector('.pcard')) return;
+  const pcard = root.querySelector('.pcard');
+  pcard.classList.toggle('is-banned', isLocked(bot));
   const st = statusMeta(bot);
   const d = bot.detail || {};
   const xp = (d && d.xp) || { level: 0, points: 0 };
@@ -1081,6 +1196,20 @@ function patchBotPage(bot) {
   if (pill) { const cls = 'pill ' + st.pill; if (pill.className !== cls) pill.className = cls; if (pill.innerHTML !== '<i></i>' + st.label) pill.innerHTML = '<i></i>' + st.label; }
   const dot = root.querySelector('[data-f="hero-dot"]');
   if (dot) { const cls = 'status-dot ' + st.dot; if (dot.className !== cls) dot.className = cls; }
+  const locked = isLocked(bot);
+  const toggleBtn = root.querySelector('.pcard__actions [data-action="toggle"]');
+  if (toggleBtn) {
+    if (toggleBtn.disabled !== locked) toggleBtn.disabled = locked;
+    if (locked) toggleBtn.title = 'Permanently banned — start disabled'; else toggleBtn.removeAttribute('title');
+    const label = locked ? 'Start disabled' : (isActive(bot) ? 'Stop' : 'Start');
+    const span = toggleBtn.querySelector('span');
+    if (span && span.textContent !== label) span.textContent = label;
+  }
+  const restartBtn = root.querySelector('.pcard__actions [data-action="restart"]');
+  if (restartBtn) {
+    if (restartBtn.disabled !== locked) restartBtn.disabled = locked;
+    restartBtn.title = locked ? 'Start disabled — banned account' : '';
+  }
   const login = root.querySelector('[data-f="hero-login"]');
   if (login) { const html = esc(bot.host) + ':' + bot.port + ' · v' + esc(bot.version) + ' · ' + (bot.loggedIn ? 'Logged in' : 'Auto login pending'); if (login.innerHTML !== html) login.innerHTML = html; }
   const tag = root.querySelector('[data-f="hero-tag"]');
@@ -1132,7 +1261,7 @@ function patchBotPage(bot) {
     const at = alertEl.querySelector('[data-f="pc-alert-text"]');
     if (at && bot.banned && at.textContent !== (bot.banText || '')) at.textContent = bot.banText || '';
     const title = alertEl.querySelector('[data-f="pc-alert-title"]');
-    const nextTitle = bot.permanentBan ? 'Permanently banned — auto-reconnect paused' : 'Banned by the server';
+    const nextTitle = bot.banLocked ? 'Permanently banned — start disabled' : (bot.permanentBan ? 'Permanently banned — auto-reconnect paused' : 'Banned by the server');
     if (title && title.textContent !== nextTitle) title.textContent = nextTitle;
   }
   const route = root.querySelector('[data-f="pc-route"]');
@@ -1399,8 +1528,8 @@ function loadDiscord(id) {
 function discordFormHtml(id, cfg, global) {
   const token = cfg && cfg.token ? cfg.token : '';
   return '<form class="ops-form discord-form" data-discord-form data-bot-id="' + esc(id) + '" autocomplete="off">'
-    + '<div class="ops-form__head"><div><h3>' + (global ? 'Payout Discord bridge' : 'Discord bridge') + '</h3><p>' + (global ? 'Relays payout confirmations to your channel.' : 'Mirrors ' + esc(id ? 'this bot' : '') + ' chat to a Discord channel.') + '</p></div>'
-    + '<span class="pill ' + (cfg && cfg.enabled ? 'pill--online' : 'pill--offline') + '"><i></i>' + (cfg && cfg.enabled ? 'enabled' : 'off') + '</span></div>'
+    + (global ? '' : '<div class="ops-form__head"><div><h3>Discord bridge</h3><p>Mirrors ' + esc(id ? 'this bot' : '') + ' chat to a Discord channel.</p></div>'
+      + '<span class="pill ' + (cfg && cfg.enabled ? 'pill--online' : 'pill--offline') + '"><i></i>' + (cfg && cfg.enabled ? 'enabled' : 'off') + '</span></div>')
     + '<div class="ops-form__grid">'
     + '<label class="afield"><span class="afield__label">Bot token</span><input type="password" data-dfield="token" value="' + esc(token) + '" placeholder="paste a token, or keep ********" autocomplete="new-password" /></label>'
     + '<label class="afield"><span class="afield__label">Guild ID</span><input type="text" data-dfield="guildId" value="' + esc(cfg && cfg.guildId ? cfg.guildId : '') + '" placeholder="discord server id" /></label>'
@@ -1419,31 +1548,36 @@ function botDiscordFor(id) {
 }
 function scriptRowHtml(s, bot) {
   const isInterval = s.type === 'interval';
-  const actionText = s.action && s.action.value ? (s.action.type === 'command' ? s.action.value : s.action.value) : '';
+  const actionText = s.action && s.action.value ? s.action.value : '';
+  const actionType = s.action && s.action.type === 'command' ? 'command' : 'chat';
   return '<div class="srow' + (s.enabled ? ' is-on' : '') + '" data-script-id="' + esc(s.id) + '">'
     + '<span class="srow__type">' + esc(isInterval ? 'interval' : 'trigger') + '</span>'
     + '<span class="srow__main"><b>' + esc(s.name || s.id) + '</b>'
-    + '<em>' + esc(isInterval ? ('every ' + fmtDuration(s.interval || 0)) : ('on ' + esc(s.trigger || 'message'))) + ' → ' + esc(actionText) + (s.cooldown ? ' · cooldown ' + fmtDuration(s.cooldown) : '') + '</em></span>'
+    + '<em>' + (isInterval ? 'every ' + esc(fmtDuration(s.interval || 0)) : 'on “' + esc(s.trigger || 'message') + '”') + '</em>'
+    + '<span class="srow__action">' + icon(actionType === 'command' ? 'terminal' : 'send') + '<code>' + esc(actionText || '—') + '</code>'
+    + (s.cooldown ? '<em>cooldown ' + esc(fmtDuration(s.cooldown)) + '</em>' : '') + '</span></span>'
     + '<span class="srow__btns">'
     + '<button class="icon-btn" type="button" data-action="script-toggle" data-id="' + esc(bot.id) + '" data-script="' + esc(s.id) + '" title="' + (s.enabled ? 'Disable' : 'Enable') + '" aria-label="' + (s.enabled ? 'Disable' : 'Enable') + ' script">' + icon(s.enabled ? 'pause' : 'play') + '</button>'
     + '<button class="icon-btn icon-btn--danger" type="button" data-action="script-delete" data-id="' + esc(bot.id) + '" data-script="' + esc(s.id) + '" title="Delete script" aria-label="Delete script">' + icon('trash') + '</button>'
     + '</span></div>';
 }
 function scriptsManagerHtml(bot) {
-  if (!bot) return '<div class="ops-empty">Select a bot to manage its scripts.</div>';
+  if (!bot) return '<section class="ops-card ops-card--empty">' + icon('terminal') + '<b>No bot selected</b><span>Pick a bot from the fleet rail.</span></section>';
   const list = state.scripts.get(bot.id) || [];
   const loaded = state.scripts.has(bot.id);
-  return '<div class="scripts-manager" data-f="scripts-manager" data-bot-id="' + esc(bot.id) + '">'
-    + '<div class="ops-actions ops-actions--wrap">'
-    + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="start">' + icon('play') + '<span>Start scripts</span></button>'
-    + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="stop">' + icon('stop') + '<span>Stop scripts</span></button>'
-    + '<button class="btn btn-ghost btn-sm" type="button" data-action="script-run" data-id="' + esc(bot.id) + '" data-script-action="reload">' + icon('restart') + '<span>Reload scripts</span></button>'
-    + '</div>'
-    + '<div class="srows" data-f="script-rows">'
-    + (loaded && list.length ? list.map((s) => scriptRowHtml(s, bot)).join('') : '<div class="group__empty">' + (loaded ? 'No scripts on this bot yet.' : 'Loading scripts…') + '</div>')
-    + '</div>'
-    + '<form class="ops-form script-add-form" data-script-add data-bot-id="' + esc(bot.id) + '" autocomplete="off">'
-    + '<h4>Add a script</h4>'
+  const enabled = list.filter((s) => s.enabled).length;
+  const rows = loaded && list.length
+    ? list.map((s) => scriptRowHtml(s, bot)).join('')
+    : '<div class="ops-empty ops-empty--inline">' + icon('terminal') + '<b>' + (loaded ? 'No scripts yet' : 'Loading scripts…') + '</b><span>' + (loaded ? 'Add an interval or message-trigger script to make this bot act on its own.' : 'Fetching this bot’s script list.') + '</span></div>';
+  return '<section class="ops-card scripts-manager" data-f="scripts-manager" data-bot-id="' + esc(bot.id) + '">'
+    + '<header class="ops-card__head">'
+    + '<div class="ops-card__title"><span class="ops-card__ico">' + icon('terminal') + '</span><div><h3>Scripts</h3><p>' + (loaded ? (list.length + ' script' + (list.length === 1 ? '' : 's') + ' · ' + enabled + ' enabled') : 'Loading this bot’s scripts…') + '</p></div></div>'
+    + '<span class="pill ' + (enabled ? 'pill--online' : 'pill--offline') + '"><i></i>' + (enabled ? 'active' : 'idle') + '</span>'
+    + '</header>'
+    + '<div class="srows" data-f="script-rows">' + rows + '</div>'
+    + '<details class="ops-add"' + (loaded && list.length ? '' : ' open') + '>'
+    + '<summary>' + icon('plus') + '<span>New script</span><em>Interval or message trigger</em></summary>'
+    + '<form class="script-add-form" data-script-add data-bot-id="' + esc(bot.id) + '" autocomplete="off">'
     + '<div class="ops-form__grid">'
     + '<label class="afield"><span class="afield__label">Type</span><select name="type"><option value="interval">interval</option><option value="message-trigger">message-trigger</option></select></label>'
     + '<label class="afield"><span class="afield__label">Trigger (message-trigger)</span><input type="text" name="trigger" placeholder="text to match" /></label>'
@@ -1455,112 +1589,166 @@ function scriptsManagerHtml(bot) {
     + '<p class="ops-note">' + icon('alert') + '<span>Command actions must start with /. Dangerous commands (!quit, !setlogin, !linkdc, !reload) are rejected.</span></p>'
     + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="script-add" data-id="' + esc(bot.id) + '">' + icon('plus') + '<span>Add script</span></button></div>'
     + '</form>'
-    + '</div>';
+    + '</details>'
+    + '</section>';
 }
 function aliasesManagerHtml() {
   const list = state.aliases;
-  return '<div class="aliases-manager" data-f="aliases-manager">'
-    + '<div class="ops-actions"><button class="btn btn-ghost btn-sm" type="button" data-action="alias-reload">' + icon('restart') + '<span>Reload aliases</span></button></div>'
+  const loaded = Array.isArray(list);
+  const count = loaded ? list.length : 0;
+  return '<section class="ops-card aliases-manager" data-f="aliases-manager">'
+    + '<header class="ops-card__head">'
+    + '<div class="ops-card__title"><span class="ops-card__ico">' + icon('sparkle') + '</span><div><h3>Global aliases</h3><p>' + (loaded ? (count + ' shortcut' + (count === 1 ? '' : 's') + ' for every bot') : 'Loading shortcuts…') + '</p></div></div>'
+    + '<button class="btn btn-ghost btn-sm" type="button" data-action="alias-reload">' + icon('restart') + '<span>Reload</span></button>'
+    + '</header>'
     + '<div class="srows" data-f="alias-rows">'
-    + (Array.isArray(list) && list.length
-      ? list.map((a) => '<div class="srow" data-alias="' + esc(a.shortcut) + '"><span class="srow__type">alias</span><span class="srow__main"><b>' + esc(a.shortcut) + '</b><em>→ ' + esc(a.command) + '</em></span><span class="srow__btns"><button class="icon-btn icon-btn--danger" type="button" data-action="alias-delete" data-alias="' + esc(a.shortcut) + '" title="Delete alias" aria-label="Delete alias">' + icon('trash') + '</button></span></div>').join('')
-      : '<div class="group__empty">' + (Array.isArray(list) ? 'No global aliases yet.' : 'Loading aliases…') + '</div>')
+    + (loaded && count
+      ? list.map((a) => '<div class="srow" data-alias="' + esc(a.shortcut) + '"><span class="srow__type">alias</span><span class="srow__main"><b>' + esc(a.shortcut) + '</b><span class="srow__action">' + icon('arrow') + '<code>' + esc(a.command) + '</code></span></span><span class="srow__btns"><button class="icon-btn icon-btn--danger" type="button" data-action="alias-delete" data-alias="' + esc(a.shortcut) + '" title="Delete alias" aria-label="Delete alias">' + icon('trash') + '</button></span></div>').join('')
+      : '<div class="ops-empty ops-empty--inline">' + icon('sparkle') + '<b>' + (loaded ? 'No aliases yet' : 'Loading aliases…') + '</b><span>' + (loaded ? 'Aliases turn a short phrase into a command any bot can use.' : 'Fetching the shared alias list.') + '</span></div>')
     + '</div>'
-    + '<form class="ops-form alias-add-form" data-alias-add autocomplete="off">'
-    + '<h4>Add a global alias</h4>'
+    + '<details class="ops-add"' + (loaded && count ? '' : ' open') + '>'
+    + '<summary>' + icon('plus') + '<span>New alias</span><em>Shortcut to a command</em></summary>'
+    + '<form data-alias-add autocomplete="off">'
     + '<div class="ops-form__grid">'
     + '<label class="afield"><span class="afield__label">Alias</span><input type="text" name="alias" placeholder="!sellall" /></label>'
     + '<label class="afield"><span class="afield__label">Command</span><input type="text" name="text" placeholder="/sell all" /></label>'
     + '</div>'
     + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="alias-add">' + icon('plus') + '<span>Add alias</span></button></div>'
     + '</form>'
-    + '</div>';
+    + '</details>'
+    + '</section>';
+}
+function payoutStats(p) {
+  const claims = (p && Array.isArray(p.claims)) ? p.claims : [];
+  const count = (status) => claims.filter((c) => (c.status || 'queued') === status).length;
+  return { total: claims.length, queued: count('queued'), paid: count('paid'), failed: count('failed') };
 }
 function payoutSummaryHtml(p) {
   const payer = findBot(p.payoutBotId);
-  return '<div class="pxstats payout-summary" data-f="payout-summary">'
-    + '<div class="pxstat is-gold"><span>Balance</span><b>' + esc(fmtCompact(p.balance)) + '</b><em>' + esc(String(p.balance)) + '</em></div>'
-    + '<div class="pxstat"><span>Total paid</span><b>' + esc(fmtCompact(p.totalPaid)) + '</b><em>' + esc(String(p.totalPaid)) + '</em></div>'
-    + '<div class="pxstat"><span>Per payout</span><b>' + esc(p.payoutAmount) + '</b><em>amount string</em></div>'
-    + '<div class="pxstat"><span>Payer bot</span><b>' + esc(payer ? payer.name : (p.payoutBotId || 'none')) + '</b><em>' + (p.payerOnline ? 'online' : 'offline — claims queue') + '</em></div>'
-    + '<div class="pxstat"><span>Auth mode</span><b>' + esc(p.authMode) + '</b><em>display only</em></div>'
+  const s = payoutStats(p);
+  return '<div class="payout-kpis" data-f="payout-summary">'
+    + '<div class="payout-kpi payout-kpi--gold"><span>Balance</span><b>' + esc(fmtCompact(p.balance)) + '</b><em>' + esc(String(p.balance)) + '</em></div>'
+    + '<div class="payout-kpi"><span>Total paid</span><b>' + esc(fmtCompact(p.totalPaid)) + '</b><em>' + esc(String(p.totalPaid)) + '</em></div>'
+    + '<div class="payout-kpi"><span>Per payout</span><b>' + esc(p.payoutAmount) + '</b><em>default amount</em></div>'
+    + '<div class="payout-kpi"><span>Payer bot</span><b class="payout-kpi__name">' + esc(payer ? payer.name : (p.payoutBotId || 'None')) + '</b><em>' + (p.payerOnline ? 'online' : 'offline — claims queue') + '</em></div>'
+    + '<div class="payout-kpi"><span>Open claims</span><b>' + s.queued + '</b><em>' + s.total + ' total · ' + s.failed + ' failed</em></div>'
+    + '</div>';
+}
+function payoutFiltersHtml(p) {
+  const s = payoutStats(p);
+  const items = [['all', 'All', s.total], ['queued', 'Queued', s.queued], ['paid', 'Paid', s.paid], ['failed', 'Failed', s.failed]];
+  return '<div class="payout-filters" data-f="payout-filters">'
+    + items.map(([key, label, n]) => '<button class="payout-filter' + (state.payoutFilter === key ? ' is-active' : '') + '" type="button" data-action="payout-filter" data-filter="' + key + '">' + esc(label) + '<em>' + n + '</em></button>').join('')
     + '</div>';
 }
 function claimsTableHtml(p) {
-  const claims = (p && Array.isArray(p.claims)) ? p.claims.slice().reverse().slice(0, 60) : [];
-  if (!claims.length) return '<div class="group__empty">No payout claims yet.</div>';
+  const all = (p && Array.isArray(p.claims)) ? p.claims.slice().reverse() : [];
+  const filter = state.payoutFilter || 'all';
+  const claims = (filter === 'all' ? all : all.filter((c) => (c.status || 'queued') === filter)).slice(0, 60);
+  if (!claims.length) {
+    const label = filter === 'all' ? 'claims' : filter + ' claims';
+    return '<div class="ops-empty ops-empty--inline">' + icon('list') + '<b>No ' + esc(label) + '</b><span>' + (all.length ? 'Try another status filter.' : 'Payouts sent from the panel appear here with their status.') + '</span></div>';
+  }
   return '<div class="ptable-wrap"><table class="ptable"><thead><tr><th>Player</th><th>Amount</th><th>Status</th><th>Created</th><th>Note</th></tr></thead><tbody>'
     + claims.map((c) => '<tr class="pclaim pclaim--' + esc(c.status || 'queued') + '">'
-      + '<td>' + esc(c.mcName || c.mcUsername || '—') + '</td>'
-      + '<td>' + esc(String(c.amount == null ? '' : c.amount)) + '</td>'
+      + '<td><b class="pclaim__name">' + esc(c.mcName || c.mcUsername || '—') + '</b></td>'
+      + '<td class="pclaim__amount">' + esc(String(c.amount == null ? '' : c.amount)) + '</td>'
       + '<td><span class="pill ' + (c.status === 'paid' ? 'pill--online' : (c.status === 'failed' ? 'pill--error' : 'pill--connecting')) + '"><i></i>' + esc(c.status || 'queued') + '</span></td>'
-      + '<td>' + esc(c.createdAt ? String(c.createdAt).slice(0, 19).replace('T', ' ') : '—') + '</td>'
+      + '<td class="pclaim__date">' + esc(c.createdAt ? String(c.createdAt).slice(0, 19).replace('T', ' ') : '—') + '</td>'
       + '<td class="ptable__note">' + esc(c.lastError || c.reason || '') + '</td>'
       + '</tr>').join('')
     + '</tbody></table></div>';
 }
 function payoutBodyHtml(p) {
   const bots = state.bots || [];
-  return (p ? payoutSummaryHtml(p) : '<div class="ops-loading">' + icon('crown') + '<span>Loading payout state…</span></div>')
-    + (p ? '<div class="dash__cols payout-cols">'
-      + '<section class="panel"><div class="panel__head"><div><div class="panel__title">' + icon('list') + '<h3>Claims</h3></div><p class="panel__sub">Queued, paying, paid and failed claims.</p></div></div>'
-      + '<div data-f="payout-claims">' + claimsTableHtml(p) + '</div></section>'
-      + '<section class="panel payout-forms"><div class="panel__head"><div><div class="panel__title">' + icon('crown') + '<h3>Update & pay</h3></div></div></div>'
-      + '<form class="ops-form" data-payout-update autocomplete="off">'
-      + '<h4>Update payout settings</h4>'
-      + '<div class="ops-form__grid">'
-      + '<label class="afield"><span class="afield__label">Payer bot</span><select name="payoutBotId">'
-      + '<option value="">— none —</option>'
-      + bots.map((b) => '<option value="' + esc(b.id) + '"' + (p.payoutBotId === b.id ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('')
-      + '</select></label>'
-      + '<label class="afield"><span class="afield__label">Payout amount</span><input type="text" name="payoutAmount" value="' + esc(p.payoutAmount) + '" placeholder="50M" /></label>'
-      + '<label class="afield"><span class="afield__label">Balance</span><input type="number" name="balance" min="0" step="any" value="' + esc(String(p.balance)) + '" inputmode="numeric" /></label>'
-      + '<label class="afield"><span class="afield__label">Auth mode</span><select name="authMode">'
-      + AUTH_MODES.map((m) => '<option value="' + esc(m) + '"' + (p.authMode === m ? ' selected' : '') + '>' + esc(m) + '</option>').join('')
-      + '</select></label>'
-      + '</div>'
-      + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="payout-update">' + icon('check') + '<span>Save payout settings</span></button></div>'
-      + '</form>'
-      + '<form class="ops-form" data-payout-pay autocomplete="off">'
-      + '<h4>Pay a player</h4>'
-      + '<div class="ops-form__grid">'
-      + '<label class="afield"><span class="afield__label">Minecraft username</span><input type="text" name="mcName" maxlength="32" placeholder="Steve" required /></label>'
-      + '<label class="afield"><span class="afield__label">Amount (blank = per payout)</span><input type="text" name="amount" placeholder="' + esc(p.payoutAmount) + '" /></label>'
-      + '</div>'
-      + '<div class="ops-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="payout-pay">' + icon('send') + '<span>Send payout</span></button></div>'
-      + '</form>'
-      + (p.discord ? '<h4 class="payout-discord__title">Payout Discord link</h4>' + discordFormHtml('', p.discord, true) : '')
-      + '</section></div>' : '');
+  if (!p) return '<div class="ops-loading">' + icon('crown') + '<span>Loading payout state…</span></div>';
+  const s = payoutStats(p);
+  return payoutSummaryHtml(p)
+    + '<div class="payout-grid">'
+    + '<div class="payout-main">'
+    + '<section class="ops-card payout-claims">'
+    + '<header class="ops-card__head"><div class="ops-card__title"><span class="ops-card__ico">' + icon('list') + '</span><div><h3>Claims</h3><p>Queued, paying, paid and failed payouts.</p></div></div>'
+    + '<span class="pill ' + (s.queued ? 'pill--connecting' : 'pill--offline') + '"><i></i>' + s.queued + ' queued</span></header>'
+    + payoutFiltersHtml(p)
+    + '<div data-f="payout-claims">' + claimsTableHtml(p) + '</div>'
+    + '</section>'
+    + '<section class="ops-card payout-help">'
+    + '<header class="ops-card__head"><div class="ops-card__title"><span class="ops-card__ico">' + icon('crown') + '</span><div><h3>How payouts work</h3><p>What happens after you press send.</p></div></div></header>'
+    + '<div class="payout-steps">'
+    + '<div class="payout-step"><b>1</b><div><strong>Send from the payer bot</strong><span>The payer must be online. The amount defaults to the per-payout value.</span></div></div>'
+    + '<div class="payout-step"><b>2</b><div><strong>Offline payers queue</strong><span>If the payer is offline or busy, the claim waits and flushes when it reconnects.</span></div></div>'
+    + '<div class="payout-step"><b>3</b><div><strong>Every claim is kept</strong><span>Paid and failed claims stay in the table with their status and error note.</span></div></div>'
+    + '</div></section>'
+    + '</div>'
+    + '<aside class="payout-rail">'
+    + '<section class="ops-card">'
+    + '<header class="ops-card__head"><div class="ops-card__title"><span class="ops-card__ico ops-card__ico--gold">' + icon('send') + '</span><div><h3>Pay a player</h3><p>Sends /pay from the payer bot.</p></div></div></header>'
+    + '<form class="payout-form" data-payout-pay autocomplete="off">'
+    + '<label class="afield"><span class="afield__label">Minecraft username</span><input type="text" name="mcName" maxlength="32" placeholder="Steve" required /></label>'
+    + '<label class="afield"><span class="afield__label">Amount <em>(blank = per payout)</em></span><input type="text" name="amount" placeholder="' + esc(p.payoutAmount) + '" /></label>'
+    + '<button class="btn btn-primary btn-block" type="submit" data-action="payout-pay">' + icon('send') + '<span>Send payout</span></button>'
+    + '</form>'
+    + '</section>'
+    + '<section class="ops-card">'
+    + '<header class="ops-card__head"><div class="ops-card__title"><span class="ops-card__ico">' + icon('edit') + '</span><div><h3>Payout settings</h3><p>Payer, default amount and balance.</p></div></div></header>'
+    + '<form class="payout-form" data-payout-update autocomplete="off">'
+    + '<label class="afield"><span class="afield__label">Payer bot</span><select name="payoutBotId">'
+    + '<option value="">— none —</option>'
+    + bots.map((b) => '<option value="' + esc(b.id) + '"' + (p.payoutBotId === b.id ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('')
+    + '</select></label>'
+    + '<div class="payout-form__row">'
+    + '<label class="afield"><span class="afield__label">Payout amount</span><input type="text" name="payoutAmount" value="' + esc(p.payoutAmount) + '" placeholder="50M" /></label>'
+    + '<label class="afield"><span class="afield__label">Balance</span><input type="number" name="balance" min="0" step="any" value="' + esc(String(p.balance)) + '" inputmode="numeric" /></label>'
+    + '</div>'
+    + '<label class="afield"><span class="afield__label">Auth mode</span><select name="authMode">'
+    + AUTH_MODES.map((m) => '<option value="' + esc(m) + '"' + (p.authMode === m ? ' selected' : '') + '>' + esc(m) + '</option>').join('')
+    + '</select></label>'
+    + '<button class="btn btn-ghost btn-block" type="submit" data-action="payout-update">' + icon('check') + '<span>Save settings</span></button>'
+    + '</form>'
+    + '</section>'
+    + '<section class="ops-card payout-discord">'
+    + '<header class="ops-card__head"><div class="ops-card__title"><span class="ops-card__ico">' + icon('send') + '</span><div><h3>Discord bridge</h3><p>Relay payout confirmations to a channel.</p></div></div></header>'
+    + (p.discord ? discordFormHtml('', p.discord, true) : '<div class="ops-empty ops-empty--inline">' + icon('send') + '<b>No bridge configured</b><span>Load payout state to configure the Discord relay.</span></div>')
+    + '</section>'
+    + '</aside></div>';
 }
 function payoutViewHtml() {
   const p = state.payout;
-  return '<div class="page-head"><div><span class="eyebrow"><i></i> Payout</span><h2>Payout</h2><p>Balance, claims and the designated payer bot. The payer sends /pay from its own account.</p></div></div>'
+  return '<div class="page-head"><div><span class="eyebrow"><i></i> Payout</span><h2>Payout</h2><p>Balance, claims and the designated payer bot. The payer sends /pay from its own account.</p></div>'
+    + '<div class="page-head__actions"><button class="btn btn-primary btn-sm" type="button" data-action="payout-focus-pay">' + icon('send') + '<span>Pay a player</span></button></div></div>'
     + '<div id="payout-root" data-f="payout-root">' + payoutBodyHtml(p) + '</div>';
 }
 function automationViewHtml() {
   const bot = opsBot('automation');
   return '<div class="page-head"><div><span class="eyebrow"><i></i> Operations</span><h2>Automation</h2><p>Per-bot modules, deploy settings and grouped fleet control.</p></div></div>'
     + '<div class="ops-layout"><aside class="ops-side" data-f="ops-groups">' + groupedFleetHtml('automation', bot ? bot.id : null) + '</aside>'
-    + '<div class="ops-main" data-f="ops-form-root">' + automationFormHtml(bot) + '</div></div>';
+    + '<div class="ops-main">' + opsBotSummaryHtml('automation', bot)
+    + '<div data-f="ops-form-root">' + automationFormHtml(bot) + '</div></div></div>';
 }
 function scriptsViewHtml() {
   const bot = opsBot('scripts');
   return '<div class="page-head"><div><span class="eyebrow"><i></i> Operations</span><h2>Scripts</h2><p>Interval scripts, message triggers and global aliases.</p></div></div>'
     + '<div class="ops-layout"><aside class="ops-side" data-f="ops-groups">' + groupedFleetHtml('scripts', bot ? bot.id : null) + '</aside>'
-    + '<div class="ops-main" data-f="scripts-root">' + scriptsManagerHtml(bot) + aliasesManagerHtml() + '</div></div>';
+    + '<div class="ops-main">' + opsBotSummaryHtml('scripts', bot)
+    + '<div class="scripts-grid"><div data-f="scripts-root">' + scriptsManagerHtml(bot) + '</div>'
+    + '<div data-f="aliases-root">' + aliasesManagerHtml() + '</div></div></div></div>';
 }
 
 /* ── targeted patches for the new views ── */
 function patchOpsGroups() {
   const el = $('[data-f="ops-groups"]');
   if (!el) return;
-  if (state.view === 'scripts') { el.innerHTML = groupedFleetHtml('scripts', opsBotIdFor('scripts')); patchScriptsFor(opsBotIdFor('scripts')); }
-  else if (state.view === 'automation') { el.innerHTML = groupedFleetHtml('automation', opsBotIdFor('automation')); }
+  if (state.view === 'scripts') { el.innerHTML = groupedFleetHtml('scripts', opsBotIdFor('scripts')); filterOpsRail(); patchScriptsFor(opsBotIdFor('scripts')); }
+  else if (state.view === 'automation') { el.innerHTML = groupedFleetHtml('automation', opsBotIdFor('automation')); filterOpsRail(); }
 }
 function patchAutomationFor(id) {
   if (!id) return;
   const root = $('[data-f="ops-form-root"]');
-  if (root && state.view === 'automation' && opsBotIdFor('automation') === id) root.innerHTML = automationFormHtml(opsBot('automation'));
+  if (root && state.view === 'automation' && opsBotIdFor('automation') === id) {
+    root.innerHTML = automationFormHtml(opsBot('automation'));
+    const sum = $('[data-f="automation-summary"]');
+    if (sum) sum.outerHTML = opsBotSummaryHtml('automation', opsBot('automation'));
+  }
   const pane = $('#bp-config-root');
   if (pane && state.view === 'bot' && state.botId === id) {
     pane.innerHTML = automationFormHtml(findBot(id));
@@ -1570,7 +1758,11 @@ function patchAutomationFor(id) {
 function patchScriptsFor(id) {
   if (!id) return;
   const root = $('[data-f="scripts-root"]');
-  if (root && state.view === 'scripts' && opsBotIdFor('scripts') === id) root.innerHTML = scriptsManagerHtml(opsBot('scripts')) + aliasesManagerHtml();
+  if (root && state.view === 'scripts' && opsBotIdFor('scripts') === id) {
+    root.innerHTML = scriptsManagerHtml(opsBot('scripts'));
+    const sum = $('[data-f="scripts-summary"]');
+    if (sum) sum.outerHTML = opsBotSummaryHtml('scripts', opsBot('scripts'));
+  }
   const pane = $('#bp-scripts-root');
   if (pane && state.view === 'bot' && state.botId === id) pane.innerHTML = botScriptsPaneHtml(findBot(id));
 }
@@ -1581,8 +1773,8 @@ function patchAliases() {
   if (pane && state.view === 'bot' && state.botId) pane.innerHTML = botScriptsPaneHtml(findBot(state.botId));
 }
 function patchPayout() {
-  // Patch only the live summary and claims table — the update/pay/Discord
-  // forms keep whatever the operator has half-typed.
+  // Patch only the live summary, filters and claims table — the update/pay/
+  // Discord forms keep whatever the operator has half-typed.
   const root = $('#payout-root');
   if (!root || state.view !== 'payout' || !state.payout) return;
   const summary = root.querySelector('[data-f="payout-summary"]');
@@ -1593,6 +1785,8 @@ function patchPayout() {
     return;
   }
   summary.outerHTML = payoutSummaryHtml(state.payout);
+  const filters = root.querySelector('[data-f="payout-filters"]');
+  if (filters) filters.outerHTML = payoutFiltersHtml(state.payout);
   const claims = root.querySelector('[data-f="payout-claims"]');
   if (claims) claims.innerHTML = claimsTableHtml(state.payout);
 }
@@ -1920,6 +2114,10 @@ function toggleMaster() {
 function handleAction(action, el) {
   const id = el ? el.getAttribute('data-id') : null;
   const act = () => {
+    if ((action === 'toggle' || action === 'restart') && id && isLocked(findBot(id))) {
+      toast('err', 'Account banned', 'This bot is permanently banned and locked offline. Staff clearance is required to unlock it.');
+      return Promise.resolve();
+    }
     if (action === 'toggle' && id) { const bot = findBot(id); const stop = !bot || bot.status === 'online'; return api('/api/bots/' + id + '/' + (stop ? 'stop' : 'start'), { method: 'POST', body: JSON.stringify({}) }).then(() => renderAll()).catch((e) => toast('err', 'Action failed', e.message)); }
     if (action === 'restart' && id) { return api('/api/bots/' + id + '/restart', { method: 'POST', body: JSON.stringify({}) }).then(() => { renderAll(); toast('ok', 'Restarting', 'Bot is reconnecting…'); }).catch((e) => toast('err', 'Action failed', e.message)); }
     if (action === 'copy-appeal' && id) {
@@ -1955,7 +2153,7 @@ function handleAction(action, el) {
     if (action === 'refresh') { return api('/api/state').then((d) => { state.bots = Array.isArray(d.bots) ? d.bots : []; state.groups = Array.isArray(d.groups) ? d.groups : []; state.stats = d.stats || {}; renderAll(); toast('ok', 'Refreshed', 'State synced.'); }).catch((e) => toast('err', 'Refresh failed', e.message)); }
     if (action === 'bot-tab' && el) { switchBotTab(el.getAttribute('data-tab')); return Promise.resolve(); }
     if (action === 'quick' && id) { return sendQuick(id, el.getAttribute('data-cmd') || ''); }
-    if (action === 'automation-pick' && id) { setOpsBotId('automation', id); patchOpsGroups(); const root = $('[data-f="ops-form-root"]'); if (root) root.innerHTML = automationFormHtml(opsBot('automation')); loadAutomation(id); return Promise.resolve(); }
+    if (action === 'automation-pick' && id) { setOpsBotId('automation', id); patchOpsGroups(); patchAutomationFor(id); loadAutomation(id); return Promise.resolve(); }
     if (action === 'scripts-pick' && id) { setOpsBotId('scripts', id); patchOpsGroups(); loadScripts(id); return Promise.resolve(); }
     if (action === 'group-collapse' && id) { state.groupOpen[id] = state.groupOpen[id] === false; patchOpsGroups(); return Promise.resolve(); }
     if (action === 'group-sort') { state.groupSort = state.groupSort === 'name' ? 'running' : (state.groupSort === 'running' ? 'status' : 'name'); patchOpsGroups(); return Promise.resolve(); }
@@ -2022,6 +2220,16 @@ function handleAction(action, el) {
     }
     if (action === 'payout-update') return submitPayoutUpdate();
     if (action === 'payout-pay') return submitPayoutPay();
+    if (action === 'payout-filter' && el) { state.payoutFilter = el.getAttribute('data-filter') || 'all'; patchPayout(); return Promise.resolve(); }
+    if (action === 'payout-focus-pay') {
+      const form = $('[data-payout-pay]');
+      if (form) {
+        const input = form.querySelector('[name="mcName"]');
+        if (input) { try { input.focus(); } catch (e) {} }
+        try { form.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' }); } catch (e) {}
+      }
+      return Promise.resolve();
+    }
     return Promise.resolve();
   };
   return act().catch((e) => toast('err', 'Action failed', e.message));
@@ -2437,6 +2645,13 @@ function init() {
     state.query = t.value;
     $$('[data-search]').forEach((o) => { if (o !== t) o.value = t.value; });
     if (state.view === 'dashboard') updateGrid();
+  });
+
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (!t || !t.matches || !t.matches('[data-ops-search]')) return;
+    state.opsQuery = t.value;
+    filterOpsRail();
   });
 
   document.addEventListener('input', (e) => {
