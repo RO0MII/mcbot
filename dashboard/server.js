@@ -2438,14 +2438,20 @@ class ManagedBot {
     const msg = clean(text, 250).trim();
     if (!msg) throw new Error('Message is empty.');
     if (!this.bot || !this.bot.player) throw new Error('Bot is not connected.');
-    // A second /afk in the same session starts a second countdown and a second
-    // walk. Only the internal GUI-retry may resend while a countdown is still
-    // pending; panel/manual clicks are ignored after a session has begun.
+    // A second /afk while a countdown or walk is still running would start a
+    // duplicate session, so that stays ignored. Once the previous session has
+    // finished, a manual /afk is a real request to AFK again: clear the stale
+    // state and arm a fresh session instead of answering "AFK ignored".
     if (/^\/afk\b/i.test(msg) && !opts.allowAfkRetry) {
       const pending = this._afkSequence && !this._afkSequence.teleported && !this._afkSequence.walked;
-      if (this._inAfkArena || this._afkWalkActive || pending) {
-        this.addLog('info', 'AFK ignored — this session has already started its one walk.');
+      if (this._afkWalkActive || pending) {
+        this.addLog('info', 'AFK ignored — a countdown or walk is already running.');
         return false;
+      }
+      if (this._inAfkArena || (this._afkSequence && this._afkSequence.walked)) {
+        this._cancelAfkSequence();
+        if (this._autoAfkRetryTimer) { clearInterval(this._autoAfkRetryTimer); this._autoAfkRetryTimer = null; }
+        this.addLog('info', 'AFK: previous session finished — starting a new one.');
       }
     }
     this.bot.chat(msg);
@@ -2453,6 +2459,10 @@ class ManagedBot {
     // /afk usually opens a chest-style GUI a few seconds later — arm the click.
     if (/^\/afk\b/i.test(msg)) {
       this._afkClickUntil = now() + 20000;
+      // The arena announcement is only treated as proof for auto /afk. Manual
+      // sends arm the same flag so the server's teleport line still triggers
+      // the single walk (spawn and arena can share coordinates).
+      this._autoAfkSent = true;
       this.addLog('info', 'AFK armed — the first slot of the GUI that opens will be clicked automatically.');
     }
     // Panel-typed /tpa, /tpahere or /tpaccept also opens a Confirm GUI. Arm it
